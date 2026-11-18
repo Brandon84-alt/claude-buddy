@@ -1,0 +1,2242 @@
+"""
+claude_buddy_qt.py - Claude Buddy's Qt side: polls the session files, pops the
+reminders on a tray icon and fills a menu with the waiting chats.
+
+Two hosts:
+  * the tracker (main.py, integrated=True): reminders on the Time Tracker icon,
+    a "Claude" submenu and a count badge (tray_icon.TrayIcon.attach_claude_buddy),
+    on/off with the claude_buddy_enabled config key (read on every poll);
+  * the standalone claude_buddy_tray.py (integrated=False): its own icon.
+
+One reminder source at a time: only the holder of <data_dir>/claude_buddy.lock
+pops anything. The tracker touches <data_dir>/claude_buddy.integrated on every
+poll; a standalone Claude Buddy that sees it fresh quits (superseded), which
+frees the lock for the tracker. No double reminders either way.
+
+The hosts also create a ClaudePanel: the waiting chats in a small always-on-top
+list in the top-right corner of the screen, one click per chat, no tray menu.
+
+A chat marked done (the ✓ on its row) leaves the list, the badge and the
+reminders until it ends a new turn: <data_dir>/claude_buddy_done.json, shared
+with the user's other computers through sync_dir.
+
+Rules and file reading: claude_buddy.py.
+"""
+from __future__ import annotations
+
+import html
+import json
+import os
+import time
+from dataclasses import replace
+
+from PyQt5.QtCore import (QCoreApplication, QDate, QEasingCurve, QLockFile, QObject, QPoint, QPropertyAnimation,
+                          QRectF, Qt, QTimer, pyqtSignal)
+from PyQt5.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPixmap
+from PyQt5.QtWidgets import (QApplication, QColorDialog, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFrame,
+                             QGraphicsDropShadowEffect, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLayout,
+                             QLineEdit, QMenu, QScrollArea, QVBoxLayout, QWidget)
+
+import claude_buddy as cb
+
+TOAST_MS = 15000
+TOAST_TAG = "claude_buddy"     # tray.last_message_tag after our own balloon
+ASLEEP_POLL_MS = 5000          # while the Claude app is closed: only check whether it opened
+DRAG_MAX_S = 60                # a header press older than this lost its release: the list refreshes again
+
+PANEL_W = 380                  # list width; the collapsed pill is as wide as its text
+PANEL_MARGIN = 12              # from the right edge of the screen, and from the taskbar
+PANEL_TOP = 12 if cb.MAC else 48   # below the top edge: clears a maximized window's title bar and
+                                   # close X (macOS: those are top-left, the menu bar is already out)
+FONT_FAMILY = "Segoe UI" if os.name == "nt" else ""   # "": the system font
+FONT_SCALE = 4 / 3 if cb.MAC else 1.0                 # macOS points are 72 dpi, Windows 96
+ROW_H = 46                     # one chat row, to fit the list above the taskbar
+DOT_COLOURS = {cb.KIND_NEEDS_YOU: "#fbbf24", cb.KIND_REVIEW: "#60a5fa", cb.KIND_FINISHED: "#8a8a8a",
+               cb.KIND_HANDED: "#a17a1d", cb.KIND_WORKING: "#cbd5e1", cb.KIND_DUE: "#fbbf24"}
+PIN_MARK = "📌"                 # a chat back from the Desk (in place of its dot)
+AGE_COLOURS = {"recent": "#d4d4d4", "old": "#8a8a8a"}   # a row's waiting time (a new one: its dot's colour)
+FRESH_TINT = 46                # alpha (of 255) of a new row's time tag, in its dot's colour
+SEP_COLOUR = "#6b6b6b"         # the "·" between the header's counts
+HAIRLINE = "#2b2b2b"           # between two chat trees
+BAR_IDLE = "#3a3a3a"           # a computer's bar on a tree with nothing for you
+HEAD_KINDS = (cb.KIND_NEEDS_YOU, cb.KIND_REVIEW, cb.KIND_DUE)   # the header's dot: the most urgent of these
+RINGS = (cb.KIND_HANDED, cb.KIND_WORKING)     # a ring, not a dot: nothing for you in that chat now
+GLOW_COLOUR = "#f59e0b"        # the "lit" dot of a chat that needs an answer
+GLOW_PERIOD_MS = 1800          # one slow breath of that glow
+CLIENT_COLOUR = "#d1d5db"      # Time Tracker's client tag on a chat
+EDGE_LINE_W, EDGE_LINE_H = 7, 56   # edge mode: the line the tucked list leaves on the screen's edge
+EDGE_SHOW_MS = 300             # the pointer resting on that line this long (no button down): the list comes out
+EDGE_HIDE_MS = 1000            # ... and away from the list this long: it tucks away again
+EDGE_POLL_MS = 120             # how often edge mode looks where the pointer is
+EDGE_FADE_MS = 140
+EDGE_IDLE = "#9ca3af"          # the line's colour when nothing is for you (else the most urgent dot's)
+INDENT = 14                   # per level of a chat tree
+DESK_ROWS = 6                  # the Desk unfolded under the list: this many rows at most
+PANEL_CSS = """
+QFrame#panel { background: #202020; border: 1px solid #3d3d3d; border-radius: 8px; }
+QLabel { color: #f3f3f3; background: transparent; }
+QLabel#detail, QLabel#age, QLabel#more, QLabel#chevron, QLabel#tick { color: #a8a8a8; }
+QLabel#stale { color: #9a9a9a; }
+QFrame#row, QFrame#head, QFrame#done, QFrame#later { border-radius: 6px; background: transparent; }
+QFrame#row:hover, QFrame#head:hover, QFrame#later:hover { background: #2f2f2f; }
+QFrame#done:hover { background: #454545; }
+"""
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def bring_back_text(n: int) -> str:
+    return f"Bring back {n} chat{'s' if n > 1 else ''} marked done"
+
+
+def hide_dock_icon() -> bool:
+    """macOS: no Dock icon for this menu-bar app (NSApplicationActivationPolicyAccessory,
+    what LSUIElement does for a bundled app). Call once the QApplication exists."""
+    if not cb.MAC:
+        return False
+    try:
+        import ctypes
+        import ctypes.util
+        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        addr = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+        # one exact prototype per call: objc_msgSend must not be called as a variadic on arm64
+        send0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(addr)
+        send1 = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long)(addr)
+        app = send0(objc.objc_getClass(b"NSApplication"), objc.sel_registerName(b"sharedApplication"))
+        return bool(app) and bool(send1(app, objc.sel_registerName(b"setActivationPolicy:"), 1))
+    except Exception:
+        return False
+
+
+class ClaudeBuddy(QObject):
+    changed = pyqtSignal(int)          # waiting chats, after every poll
+    superseded = pyqtSignal()          # standalone only: the tracker reminds now
+    awake = pyqtSignal(bool)           # the Claude app opened (True) or closed (False)
+
+    def __init__(self, tray, *, integrated: bool, enabled=None, toast_icon=None, parent=None):
+        super().__init__(parent)
+        self.tray = tray
+        self.integrated = integrated
+        self._enabled = enabled or (lambda: True)
+        self._toast_icon = toast_icon          # callable(count) -> QIcon; None: the tray's own icon
+        self.settings = cb.load_settings()
+        self.scanner = cb.SessionScanner(max_age_days=self.settings.list_max_age_days)
+        self.reminders = cb.Reminders(self.settings)
+        self.machine = cb.machine_name()
+        self.share = (cb.StatusShare(self.settings.sync_dir, self.machine, cb.machine_label(self.machine),
+                                     titles=self.settings.sync_titles, color=self.settings.color)
+                      if self.settings.sync_dir else None)
+        self.here = self.share.label if self.share else None   # set: the list names each chat's computer
+        self.colors: dict = {}                 # {computer label: tag colour}, this one's and the others'
+        self.waiting: list = []                # this computer's and the others', oldest first
+        self.hidden: list = []                 # waiting too, but marked done
+        self.later: list = []                  # waiting, but pinned for later (and the chats under them)
+        self.later_ids: set = set()            # the chats pinned, on any of the user's computers
+        self.pins: dict = {}                   # {id: newest pin mark, on or off} (effective_pins)
+        self.quiet: list = []                  # waiting, untouched for quiet_after_days: on the Desk
+        self.done_list: list = []              # [(chat, ms)] marked done this week, newest first
+        self.focus = None                      # (trees, (id, title)) when over focus_limit
+        self.local_ids: set = set()            # every chat of this computer, any age
+        self.titles: dict = {}                 # {id: title} of those (memory only)
+        self._replaced: dict = {}              # {id: what a due pin's row stands in for}
+        self.desk = None                       # the Desk window, made on first open
+        self.done_marks = cb.load_done()
+        self.claude_open = None                # unknown until the first poll
+        self.current = None                    # Time Tracker's current client here (read_current)
+        self.timelog = None                    # cb.TimeLog: the Claude time log for Time Tracker
+        self.remote_current: list = []         # [(label, text)] of the other computers' current client
+        self.panel = None                      # the ClaudePanel its host made, for the mode in fill_menu
+        self.update_status = ""                # the standalone app's last auto-update check, in words
+        self.update_checked_ms = 0             # ... and when it ran
+        self.toasted: list = []
+        self._looks: dict = {}                 # {transcript: (mtime, what it showed)}: cb.with_transcripts
+        self._errors: dict = {}                # {failed poll's place: when last logged}
+        os.makedirs(cb.data_dir(), exist_ok=True)
+        self._lock = QLockFile(os.path.join(cb.data_dir(), cb.LOCK_FILE))
+        self._claim = os.path.join(cb.data_dir(), cb.CLAIM_FILE)
+        tray.messageClicked.connect(self.on_message)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.stop)
+
+    # ------------------------------------------------------------------ #
+    # Lifecycle
+    # ------------------------------------------------------------------ #
+    def start(self):
+        self.timer.start(int(max(5.0, self.settings.poll_s) * 1000))
+        QTimer.singleShot(1500, self.tick)
+
+    def stop(self):
+        self.timer.stop()
+        self.release()
+
+    def enabled(self) -> bool:
+        try:
+            return bool(self._enabled())
+        except Exception:
+            return False
+
+    def has_lock(self) -> bool:
+        return self._lock.isLocked() or self._lock.tryLock(0)
+
+    def holds_lock(self) -> bool:
+        """This process is the one reminding (no lock attempt, unlike has_lock)."""
+        return self._lock.isLocked()
+
+    def release(self):
+        if self._lock.isLocked():
+            self._lock.unlock()
+        if self.integrated:
+            cb.clear_claim(self._claim)
+
+    def write_time_log(self, now: int, on_screen: str | None) -> int:
+        """Append this computer's Claude work to the time log Time Tracker reads (cb.TimeLog), when
+        the setting is on and Time Tracker shares a folder; lines written."""
+        folder = cb.timelog_dir(self.settings.time_log_dir) if self.settings.time_log else None
+        if folder is None:
+            self.timelog = None
+            return 0
+        marks = (self.settings.time_log_folders, self.settings.time_log_tickets)
+        if self.timelog is None or self.timelog.out_dir != folder or self.timelog.marks != marks:
+            self.timelog = cb.TimeLog(self.machine, folder, folders=marks[0], tickets=marks[1])
+        return self.timelog.poll(self.scanner.all, now, on_screen)
+
+    def tracker_active(self) -> bool:
+        """The tracker reminds (fresh claim file): a standalone Claude Buddy must not run."""
+        return cb.claim_active(self._claim, time.time(), max(90.0, 3 * self.settings.poll_s))
+
+    # ------------------------------------------------------------------ #
+    # Poll
+    # ------------------------------------------------------------------ #
+    def tick(self):
+        try:
+            now = now_ms()
+            if self.integrated:
+                if not self.enabled():
+                    if self.waiting or self._lock.isLocked():
+                        self.release()
+                        self.waiting = []
+                        self.changed.emit(0)
+                    return
+                cb.touch_claim(self._claim)
+            elif self.tracker_active():
+                self.superseded.emit()
+                return
+            st = self.settings
+            open_now = cb.claude_app_open(with_remote=st.awake_with_remote) if st.only_with_claude else True
+            if open_now != self.claude_open:
+                self.claude_open = open_now
+                self.timer.setInterval(int(max(5.0, st.poll_s) * 1000) if open_now else ASLEEP_POLL_MS)
+                if not open_now:
+                    self.waiting, self.hidden, self.later, self.quiet, self.done_list = [], [], [], [], []
+                    self.focus = None
+                    self.current, self.remote_current = None, []
+                    self.changed.emit(0)
+                self.awake.emit(open_now)
+            if not open_now:
+                return                               # asleep: no list, no icon, no reminder
+            sessions = self.scanner.scan(now)
+            metas = cb.with_transcripts(self.scanner.all, now, looks=self._looks,   # who really runs, doing what
+                                        old_ms=int(st.list_max_age_days * 24 * cb.H))
+            live = {m.desktop_id: m for m in metas}
+            sessions = [live.get(s.desktop_id, s) for s in sessions]
+            local = cb.waiting_list(sessions, include_review=st.include_review_ready,
+                                    now_ms=now, max_age_days=st.list_max_age_days,
+                                    include_finished=st.include_finished,
+                                    finished_max_age_h=st.finished_max_age_h)
+            front = cb.foreground_exe()
+            on_screen = cb.in_view(sessions) if cb.claude_in_front(front) else None
+            seen = [w for w in local if w.kind == cb.KIND_FINISHED and w.desktop_id == on_screen]
+            for w in seen:                           # it finished while on screen: seen, never grey
+                cb.mark_done(self.done_marks, w, now, keep_ms=int(st.list_max_age_days * 24 * cb.H))
+            if seen:
+                cb.save_done(self.done_marks)
+            self.current = cb.read_current(st.current_client_file or None, now_ms=now)
+            local = cb.with_handoffs(local, metas, now, every_working=st.list_working)   # work passed on: follow it
+            local = cb.with_clients(cb.with_paths(local, metas),
+                                    self.current["chats"] if self.current else {})
+            shared = cb.read_shared(st.sync_dir, self.machine, now) if self.share else []
+            if self.share:
+                self.colors = {**cb.shared_colors(st.sync_dir, self.machine), self.here: self.share.color}
+                self.remote_current = cb.remote_current(st.sync_dir, self.machine, now)
+            everyone = cb.with_shared(local, shared if st.list_remote else [],
+                                      include_review=st.include_review_ready,
+                                      now_ms=now, max_age_days=st.list_max_age_days)
+            marks = [self.done_marks] + (cb.read_shared_done(st.sync_dir, self.machine) if self.share else [])
+            done = cb.effective_done(marks)
+            self.waiting, self.hidden = cb.split_done(everyone, done)
+            self.done_list = cb.recently_done(self.hidden, done, now)
+            self.local_ids = {m.desktop_id for m in self.scanner.all}
+            self.titles = {m.desktop_id: m.title for m in self.scanner.all if m.title}
+            self._wake_opened(cb.effective_pins(marks), now)
+            self.pins = cb.effective_pins(marks)
+            self.later_ids = cb.effective_later(marks, now)
+            self.waiting, self.later = cb.split_later(self.waiting, self.later_ids)
+            by_id = {w.desktop_id: w for w in everyone}
+            back = cb.due_rows(self.pins, now, by_id, local_ids=self.local_ids, include_remote=st.list_remote)
+            self._replaced = {w.desktop_id: by_id[w.desktop_id] for w in back if w.desktop_id in by_id}
+            self.waiting = [w for w in self.waiting if w.desktop_id not in self._replaced]
+            self.waiting, self.quiet = cb.split_quiet(self.waiting, now, st.quiet_after_days,
+                                                      cb.back_times(self.pins, now), st.idle_quiet_after_h)
+            self.waiting = sorted(self.waiting + back, key=lambda w: w.since_ms)
+            listed = {w.desktop_id for w in self.waiting + self.later + self.quiet + self.hidden}
+            self.waiting = cb.fold_handed(self.waiting, listed)     # its work is shown where it went
+            self.quiet = cb.fold_handed(self.quiet, listed)
+            self.focus = cb.focus_excess(self.waiting, st.focus_limit)
+            due = []
+            if self.has_lock():     # integrated: false until a running standalone has quit
+                try:                # its own guard: an error there must not empty the list
+                    self.write_time_log(now, on_screen)
+                except Exception:
+                    pass
+                if self.share:
+                    self.share.publish(local, now, self.done_marks,
+                                       {"update": self.update_status,
+                                        "problems": cb.folder_problems(st.sync_dir, self.machine)},
+                                       cb.shared_current(self.current))
+                viewing = {on_screen} if on_screen else set()
+                if cb.remote_in_front(front):        # the Cloud PC's window: its own buddy shows them
+                    viewing |= {w.desktop_id for w in shared}
+                mine = [w for w in self.waiting if w.source is None]
+                due = self.reminders.due(self.waiting if st.remind_remote else mine, now, viewing=viewing)
+            self.changed.emit(len(cb.actionable(self.waiting)))
+            if due:
+                self.toast(due, now)
+        except Exception as e:                       # never stop polling, but leave a trace
+            self.log_error(e)
+
+    def log_error(self, e: Exception):
+        """A failed poll in the update log (where, never what: no title), each place once an hour."""
+        text, now = cb.error_text(e), time.time()
+        if now - self._errors.get(text, 0) >= 3600:
+            self._errors[text] = now
+            cb.log_update(f"poll failed ({cb.VERSION}): {text}")
+
+    def toast(self, due, now):
+        head, body = cb.toast_text(due, now)
+        icon = self._toast_icon(len(cb.actionable(self.waiting))) if self._toast_icon else self.tray.icon()
+        self.tray.showMessage(head, body, icon, TOAST_MS)
+        self.tray.last_message_tag = TOAST_TAG
+        self.toasted = list(due)
+
+    # ------------------------------------------------------------------ #
+    # User actions
+    # ------------------------------------------------------------------ #
+    def _wake_opened(self, pins: dict, now: int):
+        """A pin back in the list since its wake-up time is unpinned once its chat is opened
+        on this computer: it is part of the user's work again."""
+        focused = {m.desktop_id: m.last_focused_ms for m in self.scanner.all}
+        opened = [sid for sid, m in pins.items() if cb.is_due(m, now) and focused.get(sid, 0) >= m["wake"]]
+        for sid in opened:
+            cb.set_later(self.done_marks, sid, False, now)
+        if opened:
+            cb.save_done(self.done_marks)
+
+    def _find(self, desktop_id: str):
+        """The listed chat with this id: in the list, pinned, gone quiet or done this week."""
+        return next((x for x in self.waiting + self.later + self.quiet + [w for w, _at in self.done_list]
+                     if x.desktop_id == desktop_id), None)
+
+    def open(self, desktop_id: str):
+        w = self._find(desktop_id)
+        if w is None and desktop_id in self.pins and desktop_id not in self.local_ids:
+            pin = self.pins[desktop_id]                  # pinned on the other computer, not waiting there
+            w = cb.Waiting(desktop_id, pin.get("title"), None, cb.KIND_DUE, pin["at"], None,
+                           pin.get("where") or "other computer")
+        if w is not None and w.source:
+            if not cb.show_remote():                 # its window, since its chat cannot open here
+                self.tray.showMessage(f"This chat is on your {w.source}", f"{cb.label(w)}\nOpen it there.",
+                                      self.tray.icon(), 6000)
+        else:
+            cb.open_link(cb.deep_link(desktop_id))
+
+    def set_color(self, color: str | None):
+        """This computer's colour: its name in the header, the bar of its chats, here and
+        (through the shared file, at the next poll) on the user's other computers."""
+        if self.share is None or not color:
+            return
+        self.share.color = cb.computer_color(self.share.label, color)
+        self.colors[self.here] = self.share.color
+
+    def open_oldest(self):
+        waiting = cb.actionable(self.waiting)
+        if waiting:
+            self.open(waiting[0].desktop_id)
+
+    def mark_done(self, desktop_id: str):
+        """Finished with this chat: off the list, the badge and the reminders, here and on
+        the user's other computers, until it ends a new turn. A pinned chat is unpinned."""
+        now = now_ms()
+        w = next((x for x in self.waiting + self.later + self.quiet
+                  if x.desktop_id == desktop_id and x.kind != cb.KIND_DUE), None) or self._replaced.get(desktop_id)
+        pinned = self.pins.get(desktop_id, {}).get("on", False)
+        if w is None and not pinned:
+            return
+        if w is not None:
+            cb.mark_done(self.done_marks, w, now, keep_ms=int(self.settings.list_max_age_days * 24 * cb.H))
+        if pinned:
+            cb.set_later(self.done_marks, desktop_id, False, now)
+        cb.save_done(self.done_marks)
+        self.tick()
+
+    def undo_done(self, desktop_id: str):
+        """One chat marked done back on the list (or the Desk), on every computer."""
+        cb.undo_done(self.done_marks, desktop_id, now_ms())
+        cb.save_done(self.done_marks)
+        self.tick()
+
+    def bring_back(self):
+        """Every chat marked done back on the list (those still waiting)."""
+        cb.clear_done(self.done_marks, now_ms())
+        cb.save_done(self.done_marks)
+        self.tick()
+
+    def set_list_remote(self, on: bool):
+        """Chats from this computer only, or from all the user's computers in one list
+        (sync on); kept in claude_buddy.json. Reminders stay as they were (remind_remote)."""
+        self.settings.list_remote = bool(on)
+        cb.save_setting("list_remote", bool(on))
+        self.tick()
+
+    def is_set_aside(self, desktop_id: str) -> bool:
+        """This chat (or a chat it was started from) is pinned for later."""
+        return desktop_id in self.later_ids or any(
+            desktop_id == w.desktop_id or desktop_id in (i for i, _t in w.path) for w in self.later)
+
+    def chat_title(self, desktop_id: str) -> str:
+        w = self._find(desktop_id)
+        pin = self.pins.get(desktop_id, {})
+        return (cb.label(w) if w else None) or pin.get("title") or self.titles.get(desktop_id) or next(
+            (t for x in self.waiting + self.later + self.quiet for i, t in x.path if i == desktop_id and t),
+            "Untitled chat")
+
+    def pin(self, desktop_id: str, note: str | None = None, wake: int | None = None):
+        """Pin for later: this chat and the chats under it leave the list, the count and the
+        reminders, whatever they write, until the wake-up time (then back in the list until
+        opened) or until brought back; here and on the user's other computers."""
+        w = self._find(desktop_id)
+        where = w.source if w is not None and w.source else (
+            self.pins.get(desktop_id, {}).get("where") if desktop_id not in self.local_ids else self.here)
+        cb.set_later(self.done_marks, desktop_id, True, now_ms(), note=note, wake=wake,
+                     title=self.chat_title(desktop_id), where=where)
+        cb.save_done(self.done_marks)
+        self.tick()
+
+    def set_aside(self, desktop_id: str, on: bool = True):
+        """Pin (on, no note, no date) or bring back to the list (off). Bringing one back
+        also brings back the chat that pinned its tree, and counts as touching it (it does
+        not go quiet again for quiet_after_days)."""
+        if on:
+            self.pin(desktop_id)
+            return
+        now = now_ms()
+        w = self._find(desktop_id)
+        for sid in {desktop_id} | ({i for i, _t in w.path} if w else set()):
+            if sid in self.later_ids or sid == desktop_id:
+                cb.set_later(self.done_marks, sid, False, now)
+        cb.save_done(self.done_marks)
+        self.tick()
+
+    def open_desk(self):
+        """The Desk window: pinned for later, gone quiet, done this week."""
+        if self.desk is None:
+            self.desk = DeskWindow(self)
+        self.desk.present()
+
+    def on_message(self):
+        if getattr(self.tray, "last_message_tag", None) != TOAST_TAG:
+            return              # another balloon of the same icon (tracker messages)
+        ids = {w.desktop_id for w in self.waiting}
+        target = next((w for w in self.toasted if w.desktop_id in ids), None)
+        if target is not None:
+            self.open(target.desktop_id)
+
+    def paused(self) -> bool:
+        return now_ms() < self.reminders.paused_until_ms
+
+    def pause(self, minutes: int):
+        self.reminders.paused_until_ms = now_ms() + minutes * cb.MIN
+        self.changed.emit(len(cb.actionable(self.waiting)))
+
+    def resume(self):
+        self.reminders.paused_until_ms = 0
+        self.changed.emit(len(cb.actionable(self.waiting)))
+
+    def desk_items(self) -> list:
+        """The Desk's pinned chats (DeskPin), not due yet."""
+        return cb.desk_pins(self.pins, now_ms(), self.later, titles=self.titles, local_ids=self.local_ids,
+                            include_remote=self.settings.list_remote)
+
+    def desk_line(self) -> str:
+        """'Desk · 2 pinned · 3 gone quiet'."""
+        return cb.desk_head(len(self.desk_items()), len(self.quiet))
+
+    def summary(self) -> str:
+        n = len(cb.actionable(self.waiting))
+        text = (f"{n} Claude chat{'s' if n > 1 else ''} waiting on you" if n else
+                "No Claude chat waiting on you")
+        hidden = self.panel is not None and self.panel.list_hidden
+        return (text + (" (reminders paused)" if self.paused() else "")
+                + (f" · list hidden ({'click' if cb.MAC else 'right-click'} here to show it)" if hidden else ""))
+
+    def fill_menu(self, menu):
+        """The waiting chats (oldest first, click to open), the chats marked done, and
+        pause / resume."""
+        menu.clear()
+        now = now_ms()
+        if not self.waiting:
+            menu.addAction("No Claude chat is waiting on you").setEnabled(False)
+        else:
+            need = len(cb.actionable(self.waiting))
+            finished = sum(1 for w in self.waiting if w.kind == cb.KIND_FINISHED)
+            menu.addAction(f"Waiting on you ({need}), oldest first"
+                           + (f" · {finished} finished" if finished else "")).setEnabled(False)
+            for w in self.waiting[:12]:
+                tag = {cb.KIND_REVIEW: "  [review]", cb.KIND_FINISHED: "  [finished]",
+                       cb.KIND_WORKING: "  [working]", cb.KIND_DUE: "  [back from Desk]"}.get(w.kind, "")
+                if w.read:
+                    tag = "  [read]"
+                if w.kind == cb.KIND_HANDED and w.to:
+                    tag = f"  [→ {cb.label(cb.Waiting(w.to[0], w.to[1], None, w.kind, 0, None), 32)}]"
+                text = f"{cb.label(w, 48)}  ·  {cb.age_text(now - w.since_ms)}{cb.where(w)}{tag}"
+                act = menu.addAction(text.replace("&", "&&"))
+                sid = w.to[0] if w.kind == cb.KIND_HANDED and w.to and not w.source else w.desktop_id
+                act.triggered.connect(lambda _=False, sid=sid: self.open(sid))
+        menu.addSeparator()
+        menu.addAction(self.desk_line().replace("Desk", "Open the Desk", 1)).triggered.connect(self.open_desk)
+        if self.hidden:
+            menu.addSeparator()
+            menu.addAction(bring_back_text(len(self.hidden))).triggered.connect(self.bring_back)
+        if self.panel is not None:                   # tucked away (edge) or hidden: from here too
+            menu.addSeparator()
+            add_style_menu(menu, self.panel)
+            add_hide_action(menu, self.panel)        # hidden: the only way back
+        menu.addSeparator()
+        if self.paused():
+            until = time.strftime("%H:%M", time.localtime(self.reminders.paused_until_ms / 1000))
+            menu.addAction(f"Reminders paused until {until}: resume now").triggered.connect(self.resume)
+        else:
+            menu.addAction("Pause reminders for 1 hour").triggered.connect(lambda: self.pause(60))
+        add_version_line(menu, self)
+
+    def version_line(self) -> str:
+        return cb.version_text(self.update_status, self.update_checked_ms)
+
+
+def add_version_line(menu, buddy):
+    """The version and the last update check, greyed out, at the bottom of a right-click menu."""
+    menu.addSeparator()
+    act = menu.addAction(buddy.version_line().replace("&", "&&"))
+    act.setEnabled(False)
+    return act
+
+
+# --------------------------------------------------------------------------- #
+# The list in the top-right corner
+# --------------------------------------------------------------------------- #
+class _Clickable(QFrame):
+    clicked = pyqtSignal()
+
+    def __init__(self, name: str, tip: str = ""):
+        super().__init__()
+        self.setObjectName(name)
+        self.setAttribute(Qt.WA_Hover)
+        self.setCursor(Qt.PointingHandCursor)
+        if tip:
+            self.setToolTip(tip)
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == Qt.LeftButton and self.rect().contains(ev.pos()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(ev)
+
+
+class _Button(_Clickable):
+    """A small button on a clickable row: its click is its own, never also the row's."""
+
+    def mousePressEvent(self, ev):
+        ev.accept()
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == Qt.LeftButton and self.rect().contains(ev.pos()):
+            self.clicked.emit()
+        ev.accept()                                  # not passed on to the row (it would open the chat)
+
+
+class _Handle(_Clickable):
+    """The panel header: a click folds or unfolds the list, a drag moves the panel."""
+
+    def __init__(self, panel, tip: str):
+        super().__init__("head", tip)
+        self.panel = panel
+        self._press = None              # global point of the left-button press
+        self._dragged = False
+
+    def mousePressEvent(self, ev):
+        if ev.button() != Qt.LeftButton:
+            return super().mousePressEvent(ev)
+        self._press, self._dragged = ev.globalPos(), False
+        self.panel.drag_start()
+        ev.accept()
+
+    def mouseMoveEvent(self, ev):
+        if self._press is not None:
+            delta = ev.globalPos() - self._press
+            if self._dragged or delta.manhattanLength() >= QApplication.startDragDistance():
+                self._dragged = True             # a drag, not a click, even when locked
+                if not self.panel.locked:
+                    self.setCursor(Qt.SizeAllCursor)
+                    self.panel.drag_to(delta)
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() != Qt.LeftButton or self._press is None:
+            return super().mouseReleaseEvent(ev)
+        dragged, self._press = self._dragged, None
+        self.panel.drag_end(dragged and not self.panel.locked)
+        if not dragged:
+            super().mouseReleaseEvent(ev)            # a click: fold or unfold
+
+
+def _rect(r) -> tuple:
+    return r.x(), r.y(), r.width(), r.height()
+
+
+def _label(text: str, *, name: str = "", size: float = 9, bold: bool = False, colour: str = "") -> QLabel:
+    lab = QLabel(text)
+    font = QFont(FONT_FAMILY) if FONT_FAMILY else QFont()
+    font.setPointSizeF(size * FONT_SCALE)
+    font.setWeight(QFont.DemiBold if bold else QFont.Normal)
+    lab.setFont(font)
+    lab.setTextFormat(Qt.PlainText)
+    lab.setAttribute(Qt.WA_TransparentForMouseEvents)
+    if name:
+        lab.setObjectName(name)
+    if colour:
+        lab.setStyleSheet(f"color: {colour};")
+    return lab
+
+
+def _elided(lab: QLabel, text: str, width: int) -> QLabel:
+    lab.setText(QFontMetrics(lab.font()).elidedText(text, Qt.ElideRight, width))
+    return lab
+
+
+def _age(r, size: float = 8) -> QLabel:
+    """A row's waiting time: new (cb.freshness) in a small tag tinted with its dot's colour,
+    then light grey, then dim; a pin's day as it is."""
+    lab = _label(r.age, name="age", size=size, bold=r.fresh == "fresh" and not r.pinned)
+    if r.pinned:
+        return lab
+    if r.fresh == "fresh":
+        c = QColor(DOT_COLOURS.get(r.kind, DOT_COLOURS[cb.KIND_NEEDS_YOU]))
+        lab.setStyleSheet(f"color: {c.name()}; background: rgba({c.red()}, {c.green()}, {c.blue()}, {FRESH_TINT});"
+                          " border-radius: 4px; padding: 0px 5px;")
+    else:
+        lab.setStyleSheet(f"color: {AGE_COLOURS[r.fresh]};")
+    return lab
+
+
+def head_html(waiting, paused: bool = False, extra: str = "") -> tuple:
+    """(rich text, plain text) of the list's header: the counts, each number in its dot's
+    colour ('2 need you · 1 to review · 📌 1 back · 1 working'), 'nothing waiting' when
+    empty; then 'reminders paused' and `extra` (the client, folded)."""
+    sep = f' <span style="color:{SEP_COLOUR}">·</span> '
+    rich, plain = [], []
+    for n, words, kind in cb.head_counts(waiting):
+        pre = PIN_MARK + " " if kind == cb.KIND_DUE else ""
+        colour = DOT_COLOURS.get(kind) if kind in HEAD_KINDS else None
+        num = f'<span style="color:{colour}">{n}</span>' if colour else str(n)
+        rich.append(f"{pre}{num} {words}")
+        plain.append(f"{pre}{n} {words}")
+    if not rich:
+        rich, plain = ["nothing waiting"], ["nothing waiting"]
+    if paused:
+        rich.append('<span style="color:#a8a8a8">reminders paused</span>')
+        plain.append("reminders paused")
+    if extra:
+        rich.append(html.escape(extra))
+        plain.append(extra)
+    return sep.join(rich), " · ".join(plain)
+
+
+def _hairline() -> QFrame:
+    """The thin line between two chat trees in the list."""
+    line = QFrame()
+    line.setObjectName("hair")
+    line.setFixedHeight(1)
+    line.setStyleSheet(f"QFrame#hair {{ background: {HAIRLINE}; border: none; }}")
+    return line
+
+
+def _tag(computer: str, color: str) -> QLabel:
+    """The name of the computer a chat runs on, in that computer's colour (never colour alone)."""
+    lab = _label(computer, name="tag", size=7.5, bold=True)
+    lab.setStyleSheet(f"color: {color}; border: 1px solid {color}; border-radius: 4px; padding: 0px 4px;")
+    return lab
+
+
+PALETTE = (("Green", "#34d399"), ("Violet", "#c084fc"), ("Teal", "#2dd4bf"), ("Pink", "#f472b6"),
+           ("Lime", "#a3e635"), ("Cyan", "#22d3ee"), ("Red", "#f87171"), ("White", "#e5e7eb"))
+# never the dots' amber or blue, so a computer's colour is never read as a chat's status
+
+
+def _waited(r) -> str:
+    """'Waiting since 14:32' (the clock time, next to the duration shown in the row)."""
+    if r.kind == cb.KIND_HANDED:
+        return "Its last turn ended " + r.since.replace("since ", "", 1)
+    if r.read:
+        return "Read: you opened it after it finished. Ready " + r.since
+    if r.pinned:
+        return "Pinned for later: " + ("back in the list " + r.age if r.age != "No date" else "no date")
+    if r.kind == cb.KIND_DUE:
+        return "Back from your Desk " + r.since + ". Open it, or pin it again"
+    return {cb.KIND_FINISHED: "Finished, not opened, ", cb.KIND_WORKING: "Working "}.get(r.kind, "Waiting ") + r.since
+
+
+def _hint(r) -> str:
+    """What a click on this chat's row does."""
+    if r.source:
+        return (f"On the {r.source}: click to bring its window to the front" if cb.MAC
+                else f"On the {r.source}: open it there")
+    if r.kind == cb.KIND_HANDED:
+        return "Its work went on in that chat: click to open it."
+    return "Click to open this chat."
+
+
+def _desk_line(buddy, width: int, size: float = 8.5, *, open_: bool = False, on_click=None) -> QWidget:
+    """'▤ Desk · 2 pinned · 3 gone quiet ▸' at the bottom of the list; a small orange dot
+    (no glow) when a pinned chat needs an answer. A click unfolds the Desk under it, or
+    folds it back (on_click)."""
+    line = _Clickable("later", "Your Desk: chats pinned for later and chats gone quiet.\n"
+                               + ("Click to fold it." if open_ else "Click to show them here."))
+    ll = QHBoxLayout(line)
+    ll.setContentsMargins(8, 3, 8, 3)
+    ll.setSpacing(6)
+    ll.addWidget(_label("▤", name="more", size=size))
+    if any(p.kind == cb.KIND_NEEDS_YOU for p in buddy.desk_items()):
+        ll.addWidget(_label("●", colour=DOT_COLOURS[cb.KIND_NEEDS_YOU], size=6))
+    ll.addWidget(_elided(_label("", name="more", bold=True, size=size), buddy.desk_line(), width - 60), 1)
+    ll.addWidget(_label("▾" if open_ else "▸", name="chevron", size=size))
+    line.clicked.connect(on_click or buddy.open_desk)
+    return line
+
+
+def _desk_window_line(more: int, width: int, size: float = 8.5) -> QWidget:
+    """The unfolded Desk's last line: '+ 11 more · open the Desk window ›' (or just the
+    window: Done this week, notes)."""
+    line = _Clickable("later", "The Desk in a window of its own: everything pinned and gone quiet, "
+                               "done this week, notes and days.")
+    ll = QHBoxLayout(line)
+    ll.setContentsMargins(22, 2, 8, 2)
+    text = (f"+ {more} more · " if more else "") + "open the Desk window ›"
+    ll.addWidget(_elided(_label("", name="more", size=size), text, width - 30), 1)
+    return line
+
+
+def desk_unfolded(buddy, now: int, limit: int) -> tuple:
+    """(pinned rows, gone-quiet rows, how many did not fit) of the unfolded Desk: the pins
+    first, then the chats gone quiet, newest first, `limit` rows in all."""
+    pins = cb.desk_rows(buddy.desk_items(), now)
+    quiet, _more = cb.panel_rows(buddy.quiet, now, limit=500)
+    quiet = [replace(r, stale=True, depth=0) for r in quiet if r.kind != cb.KIND_GROUP]
+    shown_pins = pins[:limit]
+    shown_quiet = quiet[:max(0, limit - len(shown_pins))]
+    return shown_pins, shown_quiet, len(pins) + len(quiet) - len(shown_pins) - len(shown_quiet)
+
+
+def _focus_line(buddy, width: int, size: float = 8.5) -> QWidget:
+    """'7 on the go, more than 6 · pin “Contoso renewals”?': the list holds more chat trees than
+    focus_limit; a click offers to pin the least recently active one."""
+    n, (sid, title) = buddy.focus
+    line = _Clickable("later", f"{n} chat trees in the list, your limit is {buddy.settings.focus_limit} "
+                               f"(focus_limit).\nClick to pin the quietest one for later: {title}")
+    ll = QHBoxLayout(line)
+    ll.setContentsMargins(8, 3, 8, 3)
+    ll.addWidget(_elided(_label("", name="more", size=size),
+                         f"{n} on the go, more than {buddy.settings.focus_limit} · pin “{title}”?", width - 30), 1)
+    line.clicked.connect(lambda: ask_pin(buddy, sid))
+    return line
+
+
+def add_chat_actions(menu, buddy, sid: str):
+    """A chat's right-click actions: pin it for later (or change its pin, or bring it back),
+    open the Desk; done."""
+    if buddy.is_set_aside(sid) or buddy.pins.get(sid, {}).get("on"):
+        if sid in buddy.later_ids:
+            menu.addAction("Change its pin…").triggered.connect(lambda: ask_pin(buddy, sid))
+        menu.addAction("Back to the list").triggered.connect(lambda: buddy.set_aside(sid, False))
+    else:
+        menu.addAction("Pin for later…").triggered.connect(lambda: ask_pin(buddy, sid))
+    menu.addAction(buddy.desk_line().replace("Desk", "Open the Desk", 1)).triggered.connect(buddy.open_desk)
+    if buddy._find(sid) is not None or buddy.pins.get(sid, {}).get("on"):
+        menu.addAction("Done: hide this chat until it has something new").triggered.connect(
+            lambda: buddy.mark_done(sid))
+
+
+def _bar(r, name: str = "row") -> str:
+    """The style of a row's left edge: its computer's colour on the top chat of a tree, lit
+    only while the tree has something for you (dim grey otherwise); the chats under it keep
+    their dot, the same room left empty so text lines up."""
+    if not r.computer:
+        return ""
+    return f"QFrame#{name} {{ border-left: 3px solid {_bar_colour(r) if not r.depth else 'transparent'}; }}"
+
+
+def _bar_colour(r) -> str:
+    return r.color if r.hot else BAR_IDLE
+
+
+def _target(r) -> str:
+    """The chat a click on this row opens: where a handed chat's work is now, on this computer."""
+    return r.to if r.to and not r.source else r.desktop_id
+
+
+def color_menu(parent, panel) -> QMenu:
+    """The colours this computer can take, the current one checked, then "Other colour…"."""
+    menu = QMenu(parent)
+    current = (panel.buddy.share.color if panel.buddy.share else "").lower()
+    for name, value in PALETTE:
+        swatch = QPixmap(14, 14)
+        swatch.fill(QColor(value))
+        act = menu.addAction(QIcon(swatch), name)
+        act.setCheckable(True)
+        act.setChecked(value == current)
+        act.triggered.connect(lambda _=False, v=value: panel.set_color(v))
+    menu.addSeparator()
+    menu.addAction("Other colour…").triggered.connect(panel.pick_color)
+    return menu
+
+
+def _color_button(panel, here: str, color: str) -> QWidget:
+    """The computer's name in the header, in its colour; a click opens color_menu (and
+    neither folds nor drags the header)."""
+    btn = _Button("tagbtn", f"{here}: this computer's colour in every list. Click to change it.")
+    bl = QHBoxLayout(btn)
+    bl.setContentsMargins(0, 0, 0, 0)
+    bl.addWidget(_tag(here, color))
+    btn.clicked.connect(lambda: color_menu(btn, panel).exec_(QCursor.pos()))
+    return btn
+
+
+def _indented(row: QWidget, indent: int) -> QWidget:
+    """The row moved right by `indent`, its coloured bar with it, so a chat tree reads by level."""
+    if not indent:
+        return row
+    holder = QWidget()
+    hl = QHBoxLayout(holder)
+    hl.setContentsMargins(indent, 0, 0, 0)
+    hl.setSpacing(0)
+    hl.addWidget(row)
+    return holder
+
+
+def _client_tag(client: str) -> QLabel:
+    lab = _label(client, name="client", size=7.5)
+    lab.setStyleSheet(f"color: {CLIENT_COLOUR}; border: 1px solid #4b5563; border-radius: 4px; padding: 0px 4px;")
+    return lab
+
+
+def _dot(kind: str, activity: str | None = None, lit: bool = True, read: bool = False) -> QLabel:
+    """The status dot; "lit" when the chat needs an answer: a glow that slowly breathes,
+    so it stands out from the ones to review and the finished ones (lit=False: no glow, for
+    the Later part). A ring for a chat with nothing for you now: dim amber when its work
+    went to another chat; while a turn is running, what it is doing (🔨, ✏️, 🔎...) or a pale
+    ring, slowly fading in and out."""
+    if kind == cb.KIND_WORKING and activity in cb.ACTIVITIES:
+        lab = _label(cb.ACTIVITIES[activity][0], size=8)
+    elif kind == cb.KIND_DUE:                        # back from the Desk: its pin
+        lab = _label(PIN_MARK, size=8)
+    else:                                            # a review you opened since: a blue ring
+        lab = _label("○" if kind in RINGS or read else "●", colour=DOT_COLOURS.get(kind, DOT_COLOURS[cb.KIND_FINISHED]))
+    if kind == cb.KIND_WORKING:
+        fade = QGraphicsOpacityEffect(lab)
+        lab.setGraphicsEffect(fade)
+        pulse = QPropertyAnimation(fade, b"opacity", lab)
+        pulse.setStartValue(1.0)
+        pulse.setKeyValueAt(0.5, 0.3)
+        pulse.setEndValue(1.0)
+        pulse.setDuration(GLOW_PERIOD_MS)
+        pulse.setEasingCurve(QEasingCurve.InOutSine)
+        pulse.setLoopCount(-1)
+        pulse.start()
+        lab.pulse = pulse
+    if kind == cb.KIND_NEEDS_YOU and lit:
+        glow = QGraphicsDropShadowEffect(lab)
+        glow.setColor(QColor(GLOW_COLOUR))
+        glow.setBlurRadius(16)
+        glow.setOffset(0, 0)
+        lab.setGraphicsEffect(glow)
+        pulse = QPropertyAnimation(glow, b"blurRadius", lab)
+        pulse.setStartValue(6.0)
+        pulse.setKeyValueAt(0.5, 24.0)
+        pulse.setEndValue(6.0)
+        pulse.setDuration(GLOW_PERIOD_MS)
+        pulse.setEasingCurve(QEasingCurve.InOutSine)
+        pulse.setLoopCount(-1)
+        pulse.start()
+        lab.pulse = pulse                            # kept alive with the dot
+    return lab
+
+
+# --------------------------------------------------------------------------- #
+# Native window bits: on every desktop (macOS), clicks passing through (the edge line)
+# --------------------------------------------------------------------------- #
+def _native() -> bool:
+    """A real window system (not the offscreen test platform), where native calls are safe."""
+    return QApplication.instance() is not None and QApplication.platformName() in ("windows", "cocoa")
+
+
+def _objc():
+    import ctypes
+    import ctypes.util
+    objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+    objc.objc_getClass.restype = ctypes.c_void_p
+    objc.objc_getClass.argtypes = [ctypes.c_char_p]
+    objc.sel_registerName.restype = ctypes.c_void_p
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    return objc, ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+
+
+def _mac_window(widget, *, ignore_mouse: bool) -> bool:
+    """macOS: the widget's NSWindow on every desktop and over full-screen apps, never hidden
+    when the app is not active, and ignoring the mouse (the edge line) or not. To re-apply
+    after every show; never through Qt's WindowTransparentForInput (it recreates the window)."""
+    import ctypes
+    objc, addr = _objc()
+    sel = objc.sel_registerName
+    # one exact prototype per call: objc_msgSend must not be called as a variadic on arm64
+    send_id = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(addr)
+    send_bool = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(addr)
+    send_ulong = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(addr)
+    window = send_id(int(widget.winId()), sel(b"window"))
+    if not window:
+        return False
+    send_ulong(window, sel(b"setCollectionBehavior:"), (1 << 0) | (1 << 8))  # all Spaces, full-screen auxiliary
+    send_bool(window, sel(b"setHidesOnDeactivate:"), False)
+    send_bool(window, sel(b"setIgnoresMouseEvents:"), ignore_mouse)
+    return True
+
+
+def set_click_through(widget, on: bool) -> bool:
+    """Clicks pass through the widget (on) or not. Windows: WS_EX_TRANSPARENT only; the
+    window is already WS_EX_LAYERED (translucent, Qt's opacity needs it) and stays so.
+    macOS: _mac_window, which also puts it on every desktop: to call after every show.
+    False when it could not be done. Never raises."""
+    try:
+        if not _native():
+            return False
+        if os.name == "nt":
+            import ctypes
+            user32 = ctypes.windll.user32
+            get = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+            put = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+            get.restype, get.argtypes = ctypes.c_ssize_t, [ctypes.c_void_p, ctypes.c_int]
+            put.restype, put.argtypes = ctypes.c_ssize_t, [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+            hwnd = int(widget.winId())
+            style = get(hwnd, -20)                                     # GWL_EXSTYLE
+            new = style | 0x20 if on else style & ~0x20                # WS_EX_TRANSPARENT
+            if new != style:
+                put(hwnd, -20, new)
+            return True
+        if cb.MAC:
+            return _mac_window(widget, ignore_mouse=on)
+    except Exception:
+        pass
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# Docked mode (Windows): the strip is an app bar, so maximized windows stop at it
+# --------------------------------------------------------------------------- #
+ABM_NEW, ABM_REMOVE, ABM_QUERYPOS, ABM_SETPOS = 0, 1, 2, 3
+ABN_POSCHANGED, ABN_FULLSCREENAPP = 1, 2
+ABE = {"left": 0, "top": 1, "right": 2, "bottom": 3}
+DOCK_FILE = "claude_buddy_dock.json"           # the app bars of this run, to remove after a crash
+
+
+def _win32():
+    import ctypes
+    from ctypes import wintypes
+
+    class APPBARDATA(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND), ("uCallbackMessage", wintypes.UINT),
+                    ("uEdge", wintypes.UINT), ("rc", wintypes.RECT), ("lParam", wintypes.LPARAM)]
+    shell32, user32 = ctypes.windll.shell32, ctypes.windll.user32
+    shell32.SHAppBarMessage.restype = ctypes.c_size_t
+    shell32.SHAppBarMessage.argtypes = [wintypes.DWORD, ctypes.POINTER(APPBARDATA)]
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, wintypes.UINT]
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterWindowMessageW.restype = wintypes.UINT
+    return ctypes, wintypes, APPBARDATA, shell32, user32
+
+
+def appbar(msg: int, hwnd: int, *, callback: int = 0, edge: str = "right", rect=None) -> tuple:
+    """SHAppBarMessage for the strip's window; the (left, top, right, bottom) it left in rc."""
+    ctypes, wintypes, APPBARDATA, shell32, _user32 = _win32()
+    abd = APPBARDATA()
+    abd.cbSize = ctypes.sizeof(APPBARDATA)
+    abd.hWnd = hwnd
+    abd.uCallbackMessage = callback
+    abd.uEdge = ABE.get(edge, 2)
+    if rect is not None:
+        abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom = rect
+    shell32.SHAppBarMessage(msg, ctypes.byref(abd))
+    return abd.rc.left, abd.rc.top, abd.rc.right, abd.rc.bottom
+
+
+def monitor_rects() -> dict:
+    """{device name ("\\\\.\\DISPLAY1", as QScreen.name()): (left, top, right, bottom)} in
+    real pixels, for every monitor. {} on failure."""
+    try:
+        ctypes, wintypes, _abd, _shell32, user32 = _win32()
+
+        class MONITORINFOEXW(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+                        ("dwFlags", wintypes.DWORD), ("szDevice", ctypes.c_wchar * 32)]
+        out = {}
+        proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT),
+                                  wintypes.LPARAM)
+
+        def each(hmon, _hdc, _rc, _data):
+            info = MONITORINFOEXW()
+            info.cbSize = ctypes.sizeof(MONITORINFOEXW)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                r = info.rcMonitor
+                out[info.szDevice] = (r.left, r.top, r.right, r.bottom)
+            return True
+        user32.EnumDisplayMonitors(None, None, proc(each), 0)
+        return out
+    except Exception:
+        return {}
+
+
+def left_button_down() -> bool | None:
+    """The left mouse button is down right now, whichever app is in front; None when this
+    cannot be told. Never raises."""
+    try:
+        if not _native():
+            return None
+        import ctypes
+        if os.name == "nt":
+            user32 = ctypes.windll.user32
+            vk = 0x02 if user32.GetSystemMetrics(23) else 0x01   # SM_SWAPBUTTON: the physical right one
+            return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+        if cb.MAC:
+            objc, addr = _objc()
+            pressed = ctypes.CFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p)(addr)(
+                objc.objc_getClass(b"NSEvent"), objc.sel_registerName(b"pressedMouseButtons"))
+            return bool(pressed & 1)
+    except Exception:
+        pass
+    return None
+
+
+class EdgeLine(QWidget):
+    """Edge mode: the thin line the tucked-away list leaves on the screen's edge, in the
+    colour of what waits (the header's dot: orange, blue) or grey. Clicks go through it
+    to the window under it (a scrollbar is often there): the panel watches where the
+    pointer rests instead (ClaudePanel._edge_poll)."""
+
+    def __init__(self):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                         | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_MacAlwaysShowToolWindow)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.colour = EDGE_IDLE
+        self.side = "right"
+        self.hot = False                         # the pointer is on it: drawn wider
+
+    def set_look(self, colour: str, side: str, hot: bool = False):
+        if (colour, side, hot) != (self.colour, self.side, self.hot):
+            self.colour, self.side, self.hot = colour, side, hot
+            self.update()
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        rim, fill = (self.width(), self.width() - 1) if self.hot else (5, 4)
+        for w, inset, colour in ((rim, 0, QColor(0, 0, 0, 120)), (fill, 1, QColor(self.colour))):   # rim: seen on white
+            x = 0 if self.side == "left" else self.width() - w      # flush with the screen's edge
+            p.setBrush(colour)
+            p.drawRoundedRect(QRectF(x, inset, w, self.height() - 2 * inset), w / 2, w / 2)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        set_click_through(self, True)             # macOS: also on every desktop
+
+
+class ClaudePanel(QWidget):
+    """The waiting chats in a small always-on-top list in the top-right corner,
+    just under a maximized window's close X, newest first and growing downward
+    (away from Windows notifications): click a chat to open it, click the header to fold
+    the list into a one-line pill. Drag the header to move it anywhere on any screen:
+    it stays there, also after a restart (<data_dir>/claude_buddy_panel.json), keeping
+    its nearer side in place when it folds. The ✓ on a row marks that chat done (gone
+    until it ends a new turn). Right-click: done, bring the done chats back, lock the
+    position, or back to the top-right corner. Shown only by the process that reminds
+    (the lock holder), only while a chat waits, and never takes the keyboard focus."""
+
+    def __init__(self, buddy: ClaudeBuddy):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                         | Qt.WindowDoesNotAcceptFocus)
+        self.buddy = buddy
+        self.collapsed = buddy.settings.panel_collapsed
+        self.rows: list = []                  # the row frames, for tests
+        self.done_buttons: list = []          # their ✓ buttons, for tests
+        self.tags: list = []                  # the header's computer tag (sync on), for tests
+        self.client_lines: list = []          # "Cloud PC: Contoso · 1h 25m today", for tests
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_AlwaysShowToolTips)       # it is never the active window
+        self.setAttribute(Qt.WA_MacAlwaysShowToolWindow)  # macOS hides tool windows of inactive apps
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setStyleSheet(PANEL_CSS)
+        frame = QFrame()
+        frame.setObjectName("panel")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSizeConstraint(QLayout.SetFixedSize)    # the window shrinks and grows with its content
+        outer.addWidget(frame)
+        self.box = QVBoxLayout(frame)
+        self.box.setContentsMargins(6, 6, 6, 6)
+        self.content = None
+        state = cb.load_panel_state()
+        self.anchor = state["anchor"]            # None: the top-right corner
+        self.locked = state["locked"]
+        self.mode = cb.effective_mode(state["mode"] or buddy.settings.panel_mode)
+        self.dock_choice = state["dock"]         # docked: the edge picked for each screen in its menu
+        self.color_choice = state["color"]       # this computer's colour, picked in the header
+        self.list_hidden = state["hidden"]       # put away by the user: the tray icon brings it back
+        self.desk_open = state["desk_open"]      # the Desk unfolded under the list
+        buddy.set_color(self.color_choice)
+        self.tucked = self.mode == "edge"        # edge mode: put away behind its line on the screen's edge
+        self.line = None                         # ... that line (EdgeLine), made on first use
+        self._edge_timer = QTimer(self)
+        self._edge_timer.timeout.connect(self._edge_poll)
+        self._rest_since = None                  # edge: since when the pointer rests on the line (monotonic)
+        self._away_since = None                  # ... since when it is away from the list out of it
+        self._fade = None                        # the running fade in or out
+        self._cursor = QCursor.pos               # where the pointer is (tests put their own)
+        self._drag_from = None                  # the panel's position when a header press began
+        self._drag_at = 0.0                      # ... and when (time.monotonic)
+        self.desk_line = None                   # the line that opens the Desk, for tests
+        self.focus_line = None                   # "7 on the go, more than 6", for tests
+        self._stale = False                      # a poll came in during that press
+        buddy.panel = self
+        self.dock = DockManager(self) if os.name == "nt" else None   # the Mac's docked form: its menu bar
+        buddy.changed.connect(self.refresh)
+
+    def wanted(self) -> bool:
+        """Shown by the process that reminds, while a chat waits or Time Tracker says which
+        client you are on (here or on your other computer); not in docked mode (the strips),
+        nor while the user has hidden it."""
+        b = self.buddy
+        return bool(b.settings.panel and not self.list_hidden and self.mode != "docked" and b.holds_lock()
+                    and (b.waiting or b.later or b.quiet or b.current or b.remote_current))
+
+    def set_hidden(self, on: bool):
+        """Hide the list (and the docked strips) until shown again from the tray or menu bar
+        icon, also after a restart; the icon, its count and the reminders carry on."""
+        self.list_hidden = bool(on)
+        self._save()
+        self.buddy.changed.emit(len(cb.actionable(self.buddy.waiting)))   # the list, the strips, the tooltip
+
+    def set_color(self, color: str):
+        """This computer's colour, picked by clicking its name in the header; kept, and sent
+        to the other computers with the next status write."""
+        self.color_choice = color
+        self._save()
+        self.buddy.set_color(color)
+        self.buddy.tick()
+
+    def pick_color(self):
+        current = self.buddy.share.color if self.buddy.share else "#34d399"
+        c = QColorDialog.getColor(QColor(current), None, "Colour of this computer")
+        if c.isValid():
+            self.set_color(c.name())
+
+    def set_dock_edge(self, screen_name: str, edge: str):
+        """Docked: this screen's strip on that edge ("off": none), remembered."""
+        self.dock_choice = dict(self.dock_choice, **{screen_name: edge})
+        self._save()
+        if self.dock is not None:
+            self.dock.sync()
+
+    # ------------------------------------------------------------------ #
+    # Mode: floating, or edge (tucked away behind a line on the screen's edge until hovered)
+    # ------------------------------------------------------------------ #
+    def set_mode(self, mode: str):
+        self.mode = cb.effective_mode(mode)
+        self.tucked = False                          # picked in a menu: stays out until the pointer leaves it
+        if self._fade is not None:
+            self._fade.stop()
+        self.setWindowOpacity(1.0)
+        self._save()
+        self.refresh()                               # also shows or gives back the docked strips
+
+    def _apply_mode(self):
+        """After every show: macOS, on every desktop and over full-screen apps (it loses
+        that otherwise); edge mode, watch where the pointer is."""
+        set_click_through(self, False)
+        self._watch_edge()
+
+    def _watch_edge(self):
+        on = self.mode == "edge" and self.wanted()
+        if on and not self._edge_timer.isActive():
+            self._edge_timer.start(EDGE_POLL_MS)
+        elif not on:
+            self._edge_timer.stop()
+            self._rest_since = self._away_since = None
+
+    def _show_line(self):
+        """The tucked list's line: on its side's edge, level with its top, in the colour of
+        what waits."""
+        screen, anchor = self._where()
+        if screen is None:
+            return
+        if self.line is None:
+            self.line = EdgeLine()
+        side = anchor["side"] if anchor else "right"
+        kinds = {x.kind for x in cb.actionable(self.buddy.waiting)}
+        kind = next((k for k in HEAD_KINDS if k in kinds), None)
+        self.line.set_look(DOT_COLOURS[kind] if kind else EDGE_IDLE, side, self._rest_since is not None)
+        x, y, w, h = cb.edge_line_rect(self.y(), _rect(screen.availableGeometry()), side,
+                                       w=EDGE_LINE_W, h=EDGE_LINE_H)
+        self.line.setGeometry(x, y, w, h)
+        self.line.show()
+        self.line.raise_()
+
+    def _hide_line(self):
+        if self.line is not None:
+            self.line.hide()
+
+    def reveal(self):
+        """Edge mode: the list comes out of its line, fading in."""
+        if self.mode != "edge" or not self.tucked:
+            return
+        self.tucked, self._rest_since, self._away_since = False, None, None
+        self.setWindowOpacity(0.0)
+        self.refresh()                               # up to date, shown
+        self._fade_to(1.0)
+
+    def tuck(self):
+        """Edge mode: the list fades out, back behind its line."""
+        if self.mode != "edge" or self.tucked:
+            return
+        self.tucked, self._rest_since, self._away_since = True, None, None
+        self._fade_to(0.0, then=self.refresh)        # refresh: hidden, the line shown
+
+    def _fade_to(self, opacity: float, then=None):
+        if self._fade is not None:
+            self._fade.stop()
+        fade = QPropertyAnimation(self, b"windowOpacity", self)
+        fade.setDuration(EDGE_FADE_MS)
+        fade.setStartValue(self.windowOpacity())
+        fade.setEndValue(opacity)
+        if then is not None:
+            fade.finished.connect(then)
+        fade.start()
+        self._fade = fade
+
+    def _edge_poll(self):
+        """Edge mode, every EDGE_POLL_MS: the pointer resting EDGE_SHOW_MS on the line, with
+        no button down (a scrollbar being dragged), brings the list out; away from the list
+        EDGE_HIDE_MS, with no menu or dialog of it open, puts it back."""
+        if self.mode != "edge" or not self.wanted():
+            self._watch_edge()
+            return
+        pos, now = self._cursor(), time.monotonic()
+        if self.tucked:
+            line = self.line
+            on = line is not None and line.isVisible() and line.frameGeometry().adjusted(-4, -4, 4, 4).contains(pos)
+            if not on or left_button_down():
+                self._rest_since = None
+            elif self._rest_since is None:
+                self._rest_since = now
+            elif now - self._rest_since >= EDGE_SHOW_MS / 1000:
+                self.reveal()
+                return
+            if line is not None:
+                line.set_look(line.colour, line.side, self._rest_since is not None)
+            return
+        gap = PANEL_MARGIN + 4                       # the list stands this far from the edge its line was on
+        near = self.isVisible() and self.frameGeometry().adjusted(-gap, -10, gap, 10).contains(pos)
+        if near or self.dragging() or QApplication.activePopupWidget() or QApplication.activeModalWidget():
+            self._away_since = None
+        elif self._away_since is None:
+            self._away_since = now
+        elif now - self._away_since >= EDGE_HIDE_MS / 1000:
+            self.tuck()
+
+    def hideEvent(self, ev):
+        self._drag_from = None                       # a press it had is over
+        super().hideEvent(ev)
+
+    def toggle(self):
+        self.collapsed = not self.collapsed
+        self.refresh()
+
+    def refresh(self, _count=None):
+        if self.dock is not None:
+            self.dock.sync()
+        try:
+            if self.dragging():
+                self._stale = True                   # rebuilding now would drop the header being dragged
+                return
+            if not self.wanted():
+                self.hide()
+                self._hide_line()
+                self._watch_edge()
+                return
+            content = self._build(now_ms())          # before taking the old one away: an error keeps it
+            if self.content is not None:
+                self.box.removeWidget(self.content)
+                self.content.hide()                  # deleteLater only runs at the next event loop pass
+                self.content.deleteLater()
+            self.content = content
+            self.box.addWidget(self.content)
+            self.layout().activate()                 # the new size now, not at the next layout pass
+            self._place()
+            if self.mode == "edge" and self.tucked:  # put away: only its line shows
+                self.hide()
+                self._show_line()
+                self._watch_edge()
+                return
+            self._hide_line()
+            self.show()
+            self._apply_mode()
+        except Exception as e:
+            self.buddy.log_error(e)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._place()                                # keep the anchored corner where it is
+
+    # ------------------------------------------------------------------ #
+    # Moving it
+    # ------------------------------------------------------------------ #
+    def drag_start(self):
+        self._drag_from, self._drag_at = self.pos(), time.monotonic()
+
+    def dragging(self) -> bool:
+        """A header press is going on. Its release can get lost (the Cloud PC's window left
+        mid-press, a menu taking the mouse), and the list would then never be rebuilt: a
+        press with the button up, or older than DRAG_MAX_S, is over."""
+        if self._drag_from is not None and (left_button_down() is False
+                                            or time.monotonic() - self._drag_at > DRAG_MAX_S):
+            self._drag_from = None
+        return self._drag_from is not None
+
+    def drag_to(self, delta):
+        if self._drag_from is not None:
+            self.move(self._drag_from + delta)
+
+    def drag_end(self, dragged: bool):
+        self._drag_from = None
+        if dragged:
+            g = self.frameGeometry()
+            screen = QApplication.screenAt(g.center()) or QApplication.primaryScreen()
+            self.anchor = cb.panel_anchor(g.x(), g.y(), g.width(), _rect(screen.availableGeometry()))
+            self._save()
+        if dragged or self._stale:
+            self._stale = False
+            self.refresh()
+
+    def set_locked(self, on: bool):
+        self.locked = bool(on)
+        self._save()
+        self.refresh()
+
+    def reset_position(self):
+        self.anchor = None
+        self._save()
+        self.refresh()
+
+    def _save(self):
+        cb.save_panel_state({"anchor": self.anchor, "locked": self.locked, "mode": self.mode,
+                             "dock": self.dock_choice, "color": self.color_choice, "hidden": self.list_hidden,
+                             "desk_open": self.desk_open})
+
+    def toggle_desk(self):
+        """Unfold the Desk under the list, or fold it back; remembered."""
+        self.desk_open = not self.desk_open
+        self._save()
+        self.refresh()
+        if self.dock is not None:
+            self.dock.sync()
+
+    def _desk_budget(self, now_rows: int) -> int:
+        """How many Desk rows fit under the list's chat rows, DESK_ROWS at most, 2 at least."""
+        screen, _anchor = self._where()
+        if screen is None:
+            return DESK_ROWS
+        free = screen.availableGeometry().height() - PANEL_TOP - PANEL_MARGIN - 170 - now_rows * ROW_H
+        return max(2, min(DESK_ROWS, free // ROW_H))
+
+    def _row_id(self, pos) -> str | None:
+        """desktop_id of the chat row at pos (panel coordinates), None elsewhere."""
+        w = self.childAt(pos)
+        while w is not None and w is not self:
+            sid = w.property("desktop_id")
+            if sid:
+                return sid
+            w = w.parentWidget()
+        return None
+
+    def contextMenuEvent(self, ev):
+        menu = QMenu(self)
+        sid = self._row_id(ev.pos())
+        if sid is not None:
+            add_chat_actions(menu, self.buddy, sid)
+        else:
+            menu.addAction(self.buddy.desk_line().replace("Desk", "Open the Desk", 1)).triggered.connect(
+                self.buddy.open_desk)
+        if self.buddy.hidden:
+            menu.addAction(bring_back_text(len(self.buddy.hidden))).triggered.connect(self.buddy.bring_back)
+        if not menu.isEmpty():
+            menu.addSeparator()
+        lock = menu.addAction("Lock position")
+        lock.setCheckable(True)
+        lock.setChecked(self.locked)
+        lock.toggled.connect(self.set_locked)
+        back = menu.addAction("Back to the top-right corner")
+        back.setEnabled(self.anchor is not None)
+        back.triggered.connect(self.reset_position)
+        add_style_menu(menu, self)
+        add_hide_action(menu, self)
+        menu.addSeparator()
+        if self.buddy.paused():
+            menu.addAction("Resume reminders").triggered.connect(self.buddy.resume)
+        else:
+            menu.addAction("Pause reminders for 1 hour").triggered.connect(lambda: self.buddy.pause(60))
+        add_version_line(menu, self.buddy)
+        menu.exec_(ev.globalPos())
+
+    def _build(self, now: int) -> QWidget:
+        b = self.buddy
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        tip = ("Click to show the list" if self.collapsed else "Click to fold into one line") + \
+              ("\nPosition locked: right-click to unlock" if self.locked else
+               "\nDrag to move it · right-click for options")
+        head = _Handle(self, tip)
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(8, 4, 8, 4)
+        kinds = {x.kind for x in cb.actionable(b.waiting)}
+        hl.addWidget(_dot(next((k for k in HEAD_KINDS if k in kinds), cb.KIND_FINISHED)))
+        rich, self.head_text = head_html(b.waiting, b.paused(),     # the pill keeps the client in view too
+                                         cb.current_text(b.current) if self.collapsed and b.current else "")
+        head_label = _label("", bold=True)
+        head_label.setTextFormat(Qt.RichText)
+        head_label.setText(rich)
+        hl.addWidget(head_label, 1)
+        if b.here:                                   # which computer this list is on; click: its colour
+            hl.addWidget(_color_button(self, b.here, b.colors.get(b.here) or cb.computer_color(b.here)))
+        hl.addWidget(_label("▲" if self.collapsed else "▼", name="chevron", size=8))
+        head.clicked.connect(self.toggle)
+        lay.addWidget(head)
+        self.head = head
+        self.rows, self.done_buttons, self.tags, self.client_lines = [], [], [], []
+        if self.collapsed:
+            return w
+        w.setFixedWidth(PANEL_W)
+        text_w = PANEL_W - 120
+        lines = ([(b.here or "Here", cb.current_text(b.current))] if b.current else []) + list(b.remote_current)
+        for who, text in lines:                      # the client you are on, here and on the other computer
+            lab = _elided(_label("", name="detail", size=8), f"{who}: {text}", PANEL_W - 30)
+            lab.setContentsMargins(10, 0, 8, 2)
+            lay.addWidget(lab)
+            self.client_lines.append(lab)
+        rows, more = cb.panel_rows(b.waiting, now, stale_after_h=b.settings.toast_max_age_h,
+                                   limit=self._max_rows(), here=b.here, colors=b.colors)
+        self._add_rows(lay, rows, text_w)
+        if more:
+            lay.addWidget(_label(f"   + {more} more in the tray icon menu", name="more", size=8))
+        self.focus_line = _focus_line(b, PANEL_W - 30) if b.focus else None
+        if self.focus_line is not None:              # more chat trees than focus_limit
+            lay.addWidget(self.focus_line)
+        self.desk_line = None
+        if b.quiet or b.desk_items():                # pinned or gone quiet: one line, a click unfolds them
+            self.desk_line = _desk_line(b, PANEL_W - 30, open_=self.desk_open, on_click=self.toggle_desk)
+            lay.addWidget(self.desk_line)
+            if self.desk_open:
+                pins, quiet, more = desk_unfolded(b, now, self._desk_budget(len(rows)))
+                for title, part, total in (("Pinned", pins, len(b.desk_items())), ("Gone quiet", quiet, len(b.quiet))):
+                    if part:
+                        head = _label(f"{title} · {total}", name="more", size=7.5)
+                        head.setContentsMargins(22, 2, 8, 0)
+                        lay.addWidget(head)
+                        self._add_rows(lay, part, text_w, lit=False)
+                window = _desk_window_line(more, PANEL_W - 30)
+                window.clicked.connect(b.open_desk)
+                lay.addWidget(window)
+        return w
+
+    def _add_rows(self, lay, rows, text_w: int, *, lit: bool = True):
+        """One line per chat (a chat's ancestors as grey lines), a thin line between two chat
+        trees; lit=False: no glow."""
+        for i, r in enumerate(rows):
+            indent = INDENT * r.depth
+            if i and not r.depth:                    # a new chat tree begins
+                lay.addWidget(_hairline())
+            if r.kind == cb.KIND_GROUP:              # the chat a waiting one was started from
+                first = r.title.split(" › ")[0]
+                row = _Clickable("row", f"{r.title}\nWhere the chat below comes from: nothing for you there now.\n"
+                                        f"Click to open {first}.")
+                row.setProperty("desktop_id", r.desktop_id)
+                rl = QHBoxLayout(row)
+                rl.setContentsMargins(8, 2, 4, 1)
+                row.setStyleSheet(_bar(r))
+                rl.addWidget(_elided(_label("", name="more", size=8), r.title, text_w + 40 - indent), 1)
+                row.clicked.connect(lambda sid=r.desktop_id: self.buddy.open(sid))
+                lay.addWidget(_indented(row, indent))
+                continue
+            row = _Clickable("row", f"{r.title}\n{r.detail}\n{_waited(r)}\n{_hint(r)}")
+            row.setProperty("desktop_id", r.desktop_id)
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(8, 6, 4, 6)
+            rl.setSpacing(8)
+            if r.depth:
+                rl.addWidget(_label("↳", name="more", size=8), 0, Qt.AlignTop)
+            rl.addWidget(_dot(r.kind, r.activity, lit, r.read), 0, Qt.AlignTop)
+            col = QVBoxLayout()
+            col.setSpacing(1)
+            width = text_w - indent - (12 if r.depth else 0)
+            col.addWidget(_elided(_label("", name="stale" if r.stale else "", bold=True), r.title, width))
+            row.setStyleSheet(_bar(r))               # its computer: a coloured bar on the tree's top chat
+            if r.client:                             # its client, as a tag before the ask
+                line = QHBoxLayout()
+                line.setSpacing(6)
+                ctag = _client_tag(r.client)
+                line.addWidget(ctag)
+                line.addWidget(_elided(_label("", name="detail", size=8), r.detail,
+                                       max(40, width - ctag.sizeHint().width() - 6)), 1)
+                col.addLayout(line)
+            else:
+                col.addWidget(_elided(_label("", name="detail", size=8), r.detail, width))
+            rl.addLayout(col, 1)
+            rl.addWidget(_age(r), 0, Qt.AlignTop)
+            if r.kind != cb.KIND_WORKING:            # a running chat: nothing to be done with yet
+                done = _Button("done", "Done: hide this chat until it has something new")
+                dl = QHBoxLayout(done)
+                dl.setContentsMargins(6, 2, 6, 2)
+                dl.addWidget(_label("✓", name="tick", size=10))
+                done.clicked.connect(lambda sid=r.desktop_id: self.buddy.mark_done(sid))
+                rl.addWidget(done, 0, Qt.AlignVCenter)
+                self.done_buttons.append(done)
+            row.clicked.connect(lambda sid=_target(r): self.buddy.open(sid))
+            lay.addWidget(_indented(row, indent))
+            self.rows.append(row)
+
+    def _where(self) -> tuple:
+        """(screen, anchor): the screen it was dropped on, or the primary screen and the
+        top-right corner when it was never moved or that screen is gone (unplugged)."""
+        if self.anchor is not None:
+            screen = QApplication.screenAt(QPoint(*cb.anchor_point(self.anchor)))
+            if screen is not None:
+                return screen, self.anchor
+        return QApplication.primaryScreen(), None
+
+    def _max_rows(self) -> int:
+        """As many chat rows as fit between PANEL_TOP and the taskbar, 8 at most
+        (a panel dropped lower moves up while unfolded, to stay on the screen)."""
+        screen, _anchor = self._where()
+        if screen is None:
+            return 8
+        free = screen.availableGeometry().height() - PANEL_TOP - PANEL_MARGIN - 80   # header, "+ N more"
+        return max(1, min(8, free // ROW_H))
+
+    def _place(self):
+        if self.dragging():
+            return                                   # the user is moving it
+        screen, anchor = self._where()
+        if screen is None:
+            return
+        area = _rect(screen.availableGeometry())
+        if self.mode == "edge" and anchor is not None:   # against the edge of its side, at its height
+            sx, _sy, sw, _sh = area
+            anchor = dict(anchor, x=sx + sw - PANEL_MARGIN if anchor["side"] == "right" else sx + PANEL_MARGIN)
+        self.move(*cb.panel_position(self.width(), self.height(), area, anchor, margin=PANEL_MARGIN, top=PANEL_TOP))
+
+
+def add_style_menu(menu, panel):
+    """A "List style" submenu: floating, edge, docked (Windows), the current one checked;
+    with sync on, a "Chats from" submenu too: this computer only, or all the user's
+    computers in one list."""
+    sub = menu.addMenu("List style")
+    styles = [("floating", "Floating list (movable)"),
+              ("edge", "Hidden on the edge (a thin line; rest the pointer on it to show the list)")]
+    if os.name == "nt":
+        styles.append(("docked", "Docked strip (windows stop at its edge)"))
+    for mode, text in styles:
+        act = sub.addAction(text)
+        act.setCheckable(True)
+        act.setChecked(panel.mode == mode)
+        act.triggered.connect(lambda _=False, m=mode: panel.set_mode(m))
+    b = panel.buddy
+    if b.share is not None:
+        source = menu.addMenu("Chats from")
+        others = sorted(label for label in b.colors if label != b.here)
+        for on, text in ((False, f"This computer only ({b.here})"),
+                         (True, "All my computers" + (f" ({' + '.join([b.here] + others)})" if others else ""))):
+            act = source.addAction(text)
+            act.setCheckable(True)
+            act.setChecked(b.settings.list_remote == on)
+            act.triggered.connect(lambda _=False, v=on: b.set_list_remote(v))
+    return sub
+
+
+def add_hide_action(menu, panel):
+    """"Hide the list" (the strips, docked), or "Show the list again" while it is hidden."""
+    what = "strips" if panel.mode == "docked" else "list"
+    if panel.list_hidden:
+        act = menu.addAction(f"Show the {what} again")
+    else:
+        act = menu.addAction(f"Hide the {what} ({'menu bar' if cb.MAC else 'tray'} icon brings it back)")
+    act.triggered.connect(lambda: panel.set_hidden(not panel.list_hidden))
+    return act
+
+
+# --------------------------------------------------------------------------- #
+# The Desk: pinned for later, gone quiet, done this week, in a window of its own
+# --------------------------------------------------------------------------- #
+DESK_CSS = """
+QWidget#desk { background: #1b1b1b; }
+QScrollArea, QWidget#deskbody { border: none; background: transparent; }
+QLabel { color: #f3f3f3; background: transparent; }
+QLabel#detail, QLabel#age, QLabel#more, QLabel#tick { color: #a8a8a8; }
+QLabel#section { color: #e5e5e5; }
+QLabel#pill { color: #fcd34d; border: 1px solid #6b5a1e; border-radius: 4px; padding: 0px 6px; }
+QLabel#nodate { color: #a8a8a8; border: 1px solid #3d3d3d; border-radius: 4px; padding: 0px 6px; }
+QFrame#row { border-radius: 6px; background: #232323; }
+QFrame#row:hover { background: #2f2f2f; }
+QFrame#act { border-radius: 4px; border: 1px solid #3d3d3d; background: transparent; }
+QFrame#act:hover { background: #3a3a3a; }
+"""
+DESK_W, DESK_H = 520, 620
+
+
+def bring_to_front(widget):
+    """Show a window that takes the keyboard (the Desk, the pin dialog) in front of the
+    others; macOS: activate the app first, a menu-bar app is never active on its own."""
+    try:
+        if cb.MAC and _native():
+            import ctypes
+            objc, addr = _objc()
+            sel = objc.sel_registerName
+            send_id = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(addr)
+            send_bool = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool)(addr)
+            app = send_id(objc.objc_getClass(b"NSApplication"), sel(b"sharedApplication"))
+            if app:
+                send_bool(app, sel(b"activateIgnoringOtherApps:"), True)
+    except Exception:
+        pass
+    widget.show()
+    widget.raise_()
+    widget.activateWindow()
+
+
+class PinDialog(QDialog):
+    """Pin for later: a note (what's next) and when the chat comes back to the list."""
+
+    def __init__(self, title: str, mark: dict | None = None):
+        super().__init__(None, Qt.Dialog | Qt.WindowStaysOnTopHint)
+        self.setWindowTitle("Pin for later")
+        lay = QVBoxLayout(self)
+        head = QLabel()
+        head.setTextFormat(Qt.PlainText)
+        _elided(head, title, 380)
+        font = head.font()
+        font.setBold(True)
+        head.setFont(font)
+        lay.addWidget(head)
+        self.note = QLineEdit()
+        self.note.setMaxLength(cb.PIN_TEXT_MAX)
+        self.note.setPlaceholderText("What's next, in a few words (optional)")
+        self.note.setMinimumWidth(380)
+        lay.addWidget(self.note)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Back in the list:"))
+        self.when = QComboBox()
+        for key, text in cb.WAKE_CHOICES:
+            self.when.addItem(text, key)
+        row.addWidget(self.when, 1)
+        self.date = QDateEdit(QDate.currentDate().addDays(1))
+        self.date.setCalendarPopup(True)
+        self.date.setMinimumDate(QDate.currentDate())
+        self.date.setDisplayFormat("ddd d MMM yyyy")
+        self.date.setMinimumWidth(QFontMetrics(self.date.font()).horizontalAdvance("Wed 30 Sep 2026") + 40)
+        row.addWidget(self.date)
+        lay.addLayout(row)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Pin")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+        self.when.currentIndexChanged.connect(lambda _i: self.date.setEnabled(self.when.currentData() == "date"))
+        if mark:                                     # changing a pin: what it says now
+            self.note.setText(mark.get("note") or "")
+            if mark.get("wake"):
+                t = time.localtime(mark["wake"] / 1000)
+                self.date.setDate(QDate(t.tm_year, t.tm_mon, t.tm_mday))
+                self.when.setCurrentIndex(self.when.findData("date"))
+        self.date.setEnabled(self.when.currentData() == "date")
+
+    def values(self, now: int) -> tuple:
+        """(note or None, wake-up time or None)."""
+        d = self.date.date()
+        wake = cb.wake_time(self.when.currentData(), now, (d.year(), d.month(), d.day()))
+        return (self.note.text().strip() or None), wake
+
+
+def ask_pin(buddy, sid: str) -> bool:
+    """The pin dialog for this chat (filled in when it is pinned already); pins it on "Pin"."""
+    pin = buddy.pins.get(sid, {})
+    dlg = PinDialog(buddy.chat_title(sid), pin if pin.get("on") else None)
+    bring_to_front(dlg)
+    if dlg.exec_() != QDialog.Accepted:
+        return False
+    note, wake = dlg.values(now_ms())
+    buddy.pin(sid, note, wake)
+    return True
+
+
+def _act(text: str, tip: str, slot) -> QWidget:
+    """A small text button on a Desk row (its click is not the row's)."""
+    btn = _Button("act", tip)
+    bl = QHBoxLayout(btn)
+    bl.setContentsMargins(7, 2, 7, 2)
+    bl.addWidget(_label(text, size=8))
+    btn.clicked.connect(slot)
+    return btn
+
+
+class DeskWindow(QWidget):
+    """The Desk, a window of its own (the list in the corner stays small): the chats pinned
+    for later with their note and wake-up time, the chats gone quiet (waiting longer than
+    quiet_after_days), and the chats marked done this week. Click a chat to open it; each
+    row has its own buttons. Closing it only hides it."""
+
+    def __init__(self, buddy):
+        super().__init__(None, Qt.Window)
+        self.buddy = buddy
+        self.setObjectName("desk")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setStyleSheet(DESK_CSS)
+        self.setWindowTitle("Claude Buddy · Desk")
+        self.resize(DESK_W, DESK_H)
+        self.setMinimumWidth(420)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 10, 10, 10)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        outer.addWidget(self.scroll)
+        self.rows: dict = {"pinned": [], "quiet": [], "done": []}   # the row frames, for tests
+        self._sig = None                         # what the Desk shows now: rebuilt only when it changes
+        buddy.changed.connect(self.refresh)
+
+    def present(self):
+        self.refresh(force=True)
+        bring_to_front(self)
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self.isVisible():
+            self.refresh(force=True)                 # the titles are cut to the new width
+
+    def refresh(self, _count=None, *, force: bool = False):
+        if not force and not self.isVisible():
+            return                                   # rebuilt when shown again
+        try:
+            b, now = self.buddy, now_ms()
+            quiet, _more = cb.panel_rows(b.quiet, now, limit=200, here=None)
+            quiet = [r for r in quiet if r.kind != cb.KIND_GROUP]
+            pins = b.desk_items()
+            sig = repr((pins, [(r.desktop_id, r.kind, r.title, r.detail, r.age, r.read) for r in quiet],
+                        [(w.desktop_id, at) for w, at in b.done_list], time.strftime("%Y%m%d%H"),
+                        b.settings.quiet_after_days, b.settings.idle_quiet_after_h, b.settings.focus_limit,
+                        b.version_line()))
+            if sig == self._sig and not force:
+                return                               # nothing new: keep the scroll position and the hover
+            self._sig = sig
+            body = QWidget()
+            body.setObjectName("deskbody")
+            lay = QVBoxLayout(body)
+            lay.setContentsMargins(2, 2, 6, 2)
+            lay.setSpacing(4)
+            self.rows = {"pinned": [], "quiet": [], "done": []}
+            self._pinned(lay, pins, now)
+            self._quiet(lay, quiet)
+            self._done(lay)
+            st = b.settings
+            lay.addSpacing(8)
+            lay.addWidget(_label(f"Gone quiet after {st.quiet_after_days:g} days (nothing for you: "
+                                 f"{st.idle_quiet_after_h:g} hours) · focus limit {st.focus_limit or 'off'} · "
+                                 "in claude_buddy.json", name="more", size=7.5))
+            lay.addWidget(_label(b.version_line(), name="more", size=7.5))
+            lay.addStretch(1)
+            bar = self.scroll.verticalScrollBar()
+            at = bar.value()
+            self.scroll.setWidget(body)              # the previous body is deleted
+            bar.setValue(at)
+        except Exception as e:
+            self.buddy.log_error(e)
+
+    def _text_w(self) -> int:
+        return max(200, self.width() - 230)
+
+    def _section(self, lay, title: str, n: int, hint: str):
+        lay.addSpacing(6)
+        lay.addWidget(_label(f"{title} · {n}" if n else title, name="section", bold=True, size=10))
+        lay.addWidget(_label(hint, name="more", size=8))
+
+    def _row(self, lay, sid: str, title: str, detail: str, *, mark: QWidget, side: list, tip: str = "",
+             source: str | None = None) -> QWidget:
+        row = _Clickable("row", tip or f"{title}\nClick to open this chat.")
+        row.setProperty("desktop_id", sid)
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(8, 6, 6, 6)
+        rl.setSpacing(8)
+        rl.addWidget(mark, 0, Qt.AlignTop)
+        col = QVBoxLayout()
+        col.setSpacing(1)
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        width = self._text_w()
+        if source:
+            tag = _tag(source, self.buddy.colors.get(source) or cb.computer_color(source))
+            top.addWidget(tag)
+            width -= tag.sizeHint().width() + 6
+        top.addWidget(_elided(_label("", bold=True), title, width), 1)
+        col.addLayout(top)
+        col.addWidget(_elided(_label("", name="detail", size=8), detail, self._text_w()))
+        rl.addLayout(col, 1)
+        for w in side:
+            rl.addWidget(w, 0, Qt.AlignVCenter)
+        row.clicked.connect(lambda: self.buddy.open(sid))
+        lay.addWidget(row)
+        return row
+
+    def _pinned(self, lay, pins: list, now: int):
+        b = self.buddy
+        self._section(lay, "Pinned for later", len(pins),
+                      "Off the list and silent until their day comes, then back in the list until you open them.")
+        if not pins:
+            lay.addWidget(_label("Nothing pinned. Right-click a chat in the list, then Pin for later.",
+                                 name="detail", size=8.5))
+        for p in pins:
+            mark = _dot(p.kind, lit=False) if p.kind else _label(PIN_MARK, size=8)
+            pill = _label(cb.wake_text(p.wake, now), name="pill" if p.wake else "nodate", size=7.5)
+            side = [pill,
+                    _act("Change", "Change its note or its day", lambda sid=p.desktop_id: ask_pin(b, sid)),
+                    _act("To list", "Back in the list now", lambda sid=p.desktop_id: b.set_aside(sid, False)),
+                    _act("✓", "Done with it: unpinned, and off the list until it has something new",
+                         lambda sid=p.desktop_id: b.mark_done(sid))]
+            pinned_on = time.strftime("%a %d %b", time.localtime(p.at / 1000))
+            self.rows["pinned"].append(self._row(
+                lay, p.desktop_id, p.title, p.note or f"Pinned {pinned_on}, no note", mark=mark, side=side,
+                tip=f"{p.title}\n{p.note or 'No note'}\nPinned {pinned_on}\nClick to open this chat.",
+                source=p.source))
+
+    def _quiet(self, lay, rows: list):
+        b = self.buddy
+        days, hours = b.settings.quiet_after_days, b.settings.idle_quiet_after_h
+        self._section(lay, "Gone quiet", len(rows), f"Waiting on you more than {days:g} days, or nothing for you for "
+                                                    f"more than {hours:g} hours. Pin, bring back, or mark done.")
+        if not rows:
+            lay.addWidget(_label("Nothing has gone quiet.", name="detail", size=8.5))
+        for r in rows:
+            side = [_act("Pin", "Pin it for later, with a note and a day", lambda sid=r.desktop_id: ask_pin(b, sid)),
+                    _act("To list", "Back in the list for a few more days",
+                         lambda sid=r.desktop_id: b.set_aside(sid, False)),
+                    _act("✓", "Done with it: off the list until it has something new",
+                         lambda sid=r.desktop_id: b.mark_done(sid))]
+            self.rows["quiet"].append(self._row(lay, r.desktop_id, r.title, f"{r.detail} · waiting {r.age}",
+                                                mark=_dot(r.kind, r.activity, False, r.read), side=side))
+
+    def _done(self, lay):
+        b = self.buddy
+        self._section(lay, "Done this week", len(b.done_list), "Marked ✓. Undo puts one back.")
+        if not b.done_list:
+            lay.addWidget(_label("Nothing marked done this week.", name="detail", size=8.5))
+        for w, at in b.done_list[:30]:
+            when = time.strftime("%a %d %b %H:%M", time.localtime(at / 1000))
+            side = [_act("Undo", "Back where it was", lambda sid=w.desktop_id: b.undo_done(sid))]
+            self.rows["done"].append(self._row(lay, w.desktop_id, cb.label(w, 80), f"Done {when}",
+                                               mark=_label("✓", name="tick", size=9), side=side, source=w.source))
+
+
+DOCK_CSS = """
+QFrame#dock { background: #202020; border: 1px solid #3d3d3d; }
+QFrame#chip { border-radius: 6px; background: #2a2a2a; }
+QFrame#chip:hover { background: #3a3a3a; }
+"""
+DOCK_ROW_H = 34                # one chat in a side strip
+DOCK_CHIP_W = 170              # one chat in a top or bottom strip
+
+
+class DockBar(QWidget):
+    """The docked strip on one screen: a Windows app bar on the chosen edge, so maximized
+    windows stop at it, like at the taskbar. On a side, the waiting chats as a narrow list;
+    on top or at the bottom, one line of chips. Re-placed when Windows says the taskbar or
+    the screens changed, hidden while a full-screen app runs. Click a chat to open it;
+    right-click for its edge, the list style, done and pause."""
+
+    def __init__(self, manager, screen_name: str, edge: str):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                         | Qt.WindowDoesNotAcceptFocus)
+        self.manager, self.buddy = manager, manager.panel.buddy
+        self.screen_name, self.edge = screen_name, edge
+        self.hwnd, self.callback, self.registered, self.fullscreen = 0, 0, False, False
+        self.rows: list = []                     # chat rows or chips, for tests
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_AlwaysShowToolTips)
+        self.setStyleSheet(PANEL_CSS + DOCK_CSS)
+        frame = QFrame()
+        frame.setObjectName("dock")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(frame)
+        self.box = QVBoxLayout(frame)
+        self.box.setContentsMargins(0, 0, 0, 0)
+        self.content = None
+
+    def screen_(self):
+        return next((s for s in QApplication.screens() if s.name() == self.screen_name), None)
+
+    def side(self) -> bool:
+        return self.edge in ("left", "right")
+
+    def start(self):
+        self.setWindowOpacity(min(1.0, max(0.7, self.buddy.settings.docked_opacity)))
+        self.show()
+        if _native() and os.name == "nt":
+            try:
+                _c, _w, _a, _s, user32 = _win32()
+                self.hwnd = int(self.winId())
+                self.callback = user32.RegisterWindowMessageW("ClaudeBuddyAppBar")
+                appbar(ABM_NEW, self.hwnd, callback=self.callback, edge=self.edge)
+                self.registered = True
+            except Exception:
+                self.registered = False
+        self.place()
+        self.rebuild()
+
+    def place(self):
+        """Ask Windows for the strip's room on its edge (QUERYPOS: off the taskbar and the
+        other app bars), take it (SETPOS), and move there."""
+        screen = self.screen_()
+        if screen is None:
+            return
+        g = screen.geometry()
+        size = cb.strip_size(self.edge, screen.logicalDotsPerInch() / 96.0)
+        mon = monitor_rects().get(self.screen_name) if self.registered else None
+        mon = mon or (g.x(), g.y(), g.x() + g.width(), g.y() + g.height())
+        rect = cb.dock_rect(mon, self.edge, size)
+        if self.registered:
+            try:
+                rect = cb.fit_rect(appbar(ABM_QUERYPOS, self.hwnd, edge=self.edge, rect=rect), self.edge, size)
+                rect = appbar(ABM_SETPOS, self.hwnd, edge=self.edge, rect=rect)
+                _c, _w, _a, _s, user32 = _win32()
+                user32.SetWindowPos(self.hwnd, -1, rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1],
+                                    0x0010)      # HWND_TOPMOST, SWP_NOACTIVATE
+            except Exception:
+                pass
+        left, top, right, bottom = rect
+        self.setFixedSize(right - left, bottom - top)
+        if not self.registered:
+            self.move(left, top)
+
+    def nativeEvent(self, event_type, message):
+        """Windows' app bar notices: the taskbar or a screen changed, a full-screen app came or went."""
+        try:
+            if self.registered and bytes(event_type) == b"windows_generic_MSG":
+                from ctypes import wintypes
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == self.callback:
+                    if msg.wParam == ABN_POSCHANGED:
+                        QTimer.singleShot(0, self.place)
+                    elif msg.wParam == ABN_FULLSCREENAPP:
+                        self.fullscreen = bool(msg.lParam)
+                        self.setVisible(not self.fullscreen)
+        except Exception:
+            pass
+        return False, 0
+
+    def stop(self):
+        """Give the room back to the other windows (ABM_REMOVE) and hide."""
+        if self.registered:
+            try:
+                appbar(ABM_REMOVE, self.hwnd, edge=self.edge)
+            except Exception:
+                pass
+            self.registered = False
+        self.hide()
+
+    def rebuild(self):
+        try:
+            if self.content is not None:
+                self.box.removeWidget(self.content)
+                self.content.hide()
+                self.content.deleteLater()
+            self.content = self._build_side() if self.side() else self._build_line()
+            self.box.addWidget(self.content)
+        except Exception:
+            pass
+
+    def _chat_tip(self, r) -> str:
+        return f"{r.title}\n{r.detail}\n{_waited(r)}\n" + (f"On the {r.source}" if r.source else _hint(r))
+
+    def _build_side(self) -> QWidget:
+        b, now = self.buddy, now_ms()
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(4, 6, 4, 6)
+        lay.setSpacing(2)
+        width = self.width() - 12
+        kinds = {x.kind for x in cb.actionable(b.waiting)}
+        head = QHBoxLayout()
+        head.setContentsMargins(4, 0, 4, 2)
+        head.addWidget(_dot(next((k for k in HEAD_KINDS if k in kinds), cb.KIND_FINISHED)))
+        head.addWidget(_elided(_label("", bold=True, size=8.5), cb.panel_head(b.waiting, b.paused())[8:]
+                               or "nothing waiting", width - 70), 1)
+        if b.here:
+            head.addWidget(_color_button(self.manager.panel, b.here, b.colors.get(b.here) or cb.computer_color(b.here)))
+        lay.addLayout(head)
+        lines = ([(b.here or "Here", cb.current_text(b.current))] if b.current else []) + list(b.remote_current)
+        for who, text in lines:
+            lab = _elided(_label("", name="detail", size=7.5), f"{who}: {text}", width - 8)
+            lab.setContentsMargins(6, 0, 4, 0)
+            lay.addWidget(lab)
+        fit = max(1, (self.height() - 70 - 16 * len(lines)) // DOCK_ROW_H)
+        rows, more = cb.panel_rows(b.waiting, now, stale_after_h=b.settings.toast_max_age_h, limit=fit,
+                                   here=b.here, colors=b.colors)
+        self.rows = []
+        self._side_rows(lay, rows, width)
+        if more:
+            lay.addWidget(_label(f"  + {more} more", name="more", size=7.5))
+        panel = self.manager.panel
+        if b.quiet or b.desk_items():                # pinned or gone quiet: one line, as in the list
+            lay.addWidget(_desk_line(b, width, size=7.5, open_=panel.desk_open, on_click=panel.toggle_desk))
+            if panel.desk_open:
+                room = max(2, (self.height() - 110 - 16 * len(lines)) // DOCK_ROW_H - len(self.rows))
+                pins, quiet, more = desk_unfolded(b, now, min(DESK_ROWS, room))
+                self._side_rows(lay, pins + quiet, width, lit=False)
+                window = _desk_window_line(more, width, size=7.5)
+                window.clicked.connect(b.open_desk)
+                lay.addWidget(window)
+        lay.addStretch(1)
+        return w
+
+    def _side_rows(self, lay, rows, width: int, *, lit: bool = True):
+        for r in rows:
+            indent = 8 * r.depth
+            row = _Clickable("row", self._chat_tip(r) if r.kind != cb.KIND_GROUP else r.title)
+            row.setProperty("desktop_id", r.desktop_id)
+            row.setStyleSheet(_bar(r))
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(4, 3, 4, 3)
+            rl.setSpacing(5)
+            row.clicked.connect(lambda sid=_target(r): self.buddy.open(sid))
+            if r.kind == cb.KIND_GROUP:
+                rl.addWidget(_elided(_label("", name="more", size=7.5), r.title, width - 12 - indent), 1)
+                lay.addWidget(_indented(row, indent))
+                continue
+            rl.addWidget(_dot(r.kind, r.activity, lit, r.read), 0, Qt.AlignTop)
+            col = QVBoxLayout()
+            col.setSpacing(0)
+            col.addWidget(_elided(_label("", name="stale" if r.stale else "", bold=True, size=8), r.title,
+                                  width - 30 - indent))
+            line = QHBoxLayout()                     # its time (coloured while new), then the rest
+            line.setSpacing(5)
+            room = width - 30 - indent
+            if r.kind != cb.KIND_HANDED:
+                age = _age(r, 7.5)
+                line.addWidget(age)
+                room -= age.sizeHint().width() + 5
+            rest = r.detail if r.kind in (cb.KIND_HANDED, cb.KIND_WORKING) or r.pinned else (r.client or "")
+            line.addWidget(_elided(_label("", name="detail", size=7.5), rest, max(20, room)), 1)
+            col.addLayout(line)
+            rl.addLayout(col, 1)
+            lay.addWidget(_indented(row, indent))
+            self.rows.append(row)
+
+    def _build_line(self) -> QWidget:
+        b, now = self.buddy, now_ms()
+        w = QWidget()
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(8, 1, 8, 1)
+        lay.setSpacing(6)
+        kinds = {x.kind for x in cb.actionable(b.waiting)}
+        lay.addWidget(_dot(next((k for k in HEAD_KINDS if k in kinds), cb.KIND_FINISHED)))
+        text = cb.panel_head(b.waiting, b.paused())
+        if b.current:
+            text += "  ·  " + cb.current_text(b.current)
+        for who, other in b.remote_current:
+            text += f"  ·  {who}: {other}"
+        head = _label(text, bold=True, size=8)
+        lay.addWidget(head)
+        if b.here:
+            lay.addWidget(_color_button(self.manager.panel, b.here, b.colors.get(b.here) or cb.computer_color(b.here)))
+        room = self.width() - head.sizeHint().width() - 140
+        rows, more = cb.panel_rows(b.waiting, now, stale_after_h=b.settings.toast_max_age_h, limit=50,
+                                   here=b.here, colors=b.colors)
+        chats = [r for r in rows if r.kind != cb.KIND_GROUP]
+        fit = max(0, room // (DOCK_CHIP_W + 6))
+        self.rows = []
+        for r in chats[:fit]:
+            chip = _Clickable("chip", self._chat_tip(r))
+            chip.setProperty("desktop_id", r.desktop_id)
+            if r.computer:
+                chip.setStyleSheet(f"QFrame#chip {{ border-left: 3px solid {_bar_colour(r)}; }}")
+            cl = QHBoxLayout(chip)
+            cl.setContentsMargins(6, 1, 6, 1)
+            cl.setSpacing(4)
+            cl.addWidget(_dot(r.kind, r.activity, read=r.read))
+            cl.addWidget(_elided(_label("", name="stale" if r.stale else "", size=8), r.title, DOCK_CHIP_W - 30))
+            chip.clicked.connect(lambda sid=_target(r): self.buddy.open(sid))
+            lay.addWidget(chip)
+            self.rows.append(chip)
+        hidden = len(chats) - len(self.rows) + more
+        if hidden > 0:
+            lay.addWidget(_label(f"+ {hidden} more", name="more", size=8))
+        if b.quiet or b.desk_items():                # the Desk: its counts, a click opens it
+            desk = _Clickable("chip", "Your Desk: pinned for later, gone quiet, done this week. Click to open it.")
+            dl = QHBoxLayout(desk)
+            dl.setContentsMargins(6, 1, 6, 1)
+            dl.addWidget(_label("▤ " + b.desk_line(), name="more", size=8))
+            desk.clicked.connect(b.open_desk)
+            lay.addWidget(desk)
+        lay.addStretch(1)
+        return w
+
+    def contextMenuEvent(self, ev):
+        menu = QMenu(self)
+        w, sid = self.childAt(ev.pos()), None
+        while w is not None and w is not self and sid is None:
+            sid = w.property("desktop_id") or None
+            w = w.parentWidget()
+        if sid:
+            add_chat_actions(menu, self.buddy, sid)
+        else:
+            menu.addAction(self.buddy.desk_line().replace("Desk", "Open the Desk", 1)).triggered.connect(
+                self.buddy.open_desk)
+        if self.buddy.hidden:
+            menu.addAction(bring_back_text(len(self.buddy.hidden))).triggered.connect(self.buddy.bring_back)
+        if not menu.isEmpty():
+            menu.addSeparator()
+        edge_menu = menu.addMenu("This screen's strip")
+        for edge in cb.DOCK_EDGES:
+            act = edge_menu.addAction(edge.capitalize() if edge != "off" else "Off (no strip on this screen)")
+            act.setCheckable(True)
+            act.setChecked(edge == self.edge)
+            act.triggered.connect(lambda _=False, e=edge: self.manager.panel.set_dock_edge(self.screen_name, e))
+        add_style_menu(menu, self.manager.panel)
+        add_hide_action(menu, self.manager.panel)
+        menu.addSeparator()
+        if self.buddy.paused():
+            menu.addAction("Resume reminders").triggered.connect(self.buddy.resume)
+        else:
+            menu.addAction("Pause reminders for 1 hour").triggered.connect(lambda: self.buddy.pause(60))
+        add_version_line(menu, self.buddy)
+        menu.exec_(ev.globalPos())
+
+
+class DockManager(QObject):
+    """One DockBar per screen whose edge is not "off" (docked mode only), kept in step with
+    the screens, the chats and the Claude app; every strip given back on exit. A strip left
+    by a run that was killed (its window gone) is given back at start."""
+
+    def __init__(self, panel):
+        super().__init__(panel)
+        self.panel, self.buddy = panel, panel.buddy
+        self.bars: dict = {}
+        app = QApplication.instance()
+        if app is not None:
+            app.screenAdded.connect(lambda _s: self.sync())
+            app.screenRemoved.connect(lambda _s: self.sync())
+            app.aboutToQuit.connect(self.release_all)
+        self.clear_stale()
+
+    def wanted(self) -> bool:
+        b = self.buddy
+        return bool(self.panel.mode == "docked" and b.settings.panel and not self.panel.list_hidden
+                    and b.holds_lock() and b.claude_open is not False)
+
+    def edges(self) -> dict:
+        primary = QApplication.primaryScreen()
+        screens = [(s.name(), s.geometry().width(), s.geometry().height(), s is primary)
+                   for s in QApplication.screens()]
+        return cb.dock_edges(screens, self.panel.dock_choice, self.buddy.settings.dock_edges)
+
+    def sync(self):
+        try:
+            if not self.wanted():
+                self.release_all()
+                return
+            edges = self.edges()
+            for name, bar in list(self.bars.items()):
+                if edges.get(name, "off") != bar.edge:
+                    bar.stop()
+                    bar.deleteLater()
+                    del self.bars[name]
+            for name, edge in edges.items():
+                if edge != "off" and name not in self.bars:
+                    self.bars[name] = DockBar(self, name, edge)
+                    self.bars[name].start()
+            for bar in self.bars.values():
+                if not bar.fullscreen:
+                    bar.rebuild()
+            self._remember()
+        except Exception:
+            pass
+
+    def release_all(self):
+        for bar in self.bars.values():
+            bar.stop()
+            bar.deleteLater()
+        self.bars = {}
+        self._remember()
+
+    def _remember(self):
+        try:
+            path = os.path.join(cb.data_dir(), DOCK_FILE)
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump([bar.hwnd for bar in self.bars.values() if bar.registered], f)
+            os.replace(path + ".tmp", path)
+        except OSError:
+            pass
+
+    def clear_stale(self):
+        """App bars of a run that ended without giving them back (killed, crashed): their
+        window is gone, so give their room back (ABM_REMOVE with the old window id)."""
+        try:
+            with open(os.path.join(cb.data_dir(), DOCK_FILE), encoding="utf-8") as f:
+                hwnds = [h for h in json.load(f) if isinstance(h, int)]
+        except (OSError, ValueError):
+            return
+        if not (_native() and os.name == "nt"):
+            return
+        try:
+            _c, _w, _a, _s, user32 = _win32()
+            for h in hwnds:
+                if not user32.IsWindow(h):
+                    appbar(ABM_REMOVE, h)
+        except Exception:
+            pass
+        self._remember()
