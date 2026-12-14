@@ -706,29 +706,19 @@ def _age(r, size: float = 8) -> QLabel:
     return lab
 
 
-def head_html(waiting, paused: bool = False, extra: str = "", *, blind: bool = False) -> tuple:
-    """(rich text, plain text) of the list's header: the counts, each number in its dot's
-    colour ('2 need you · 1 to review · 📌 1 back · 1 working'), 'nothing waiting' when
-    empty ('can't tell what waits' when it cannot read the chats: blind); then 'reminders
-    paused' and `extra` (the client, folded)."""
-    sep = f' <span style="color:{SEP_COLOUR}">·</span> '
-    rich, plain = [], []
-    for n, words, kind in cb.head_counts(waiting):
-        pre = PIN_MARK + " " if kind == cb.KIND_DUE else ""
-        colour = DOT_COLOURS.get(kind) if kind in HEAD_KINDS else None
-        num = f'<span style="color:{colour}">{n}</span>' if colour else str(n)
-        rich.append(f"{pre}{num} {words}")
-        plain.append(f"{pre}{n} {words}")
-    if not rich:
-        empty = "can't tell what waits" if blind else "nothing waiting"
-        rich, plain = [empty], [empty]
-    if paused:
-        rich.append('<span style="color:#a8a8a8">reminders paused</span>')
-        plain.append("reminders paused")
-    if extra:
-        rich.append(html.escape(extra))
-        plain.append(extra)
-    return sep.join(rich), " · ".join(plain)
+def head_lines(waiting, paused: bool = False, *, blind: bool = False) -> tuple:
+    """The list's header in two lines: (headline, its colour, the small line under it).
+    The headline is the most urgent count ('2 need you', in its dot's colour); the small
+    line, the others and 'reminders paused' ('1 to review · 1 working · 1 finished').
+    'Nothing waiting' when empty, 'Can't tell what waits' when it cannot read the chats (blind)."""
+    counts = [(f"{PIN_MARK} " if kind == cb.KIND_DUE else "") + f"{n} {words}"
+              for n, words, kind in cb.head_counts(waiting)]
+    kinds = [kind for _n, _w, kind in cb.head_counts(waiting)]
+    if counts:
+        headline, colour, rest = counts[0], DOT_COLOURS.get(kinds[0]) if kinds[0] in HEAD_KINDS else "", counts[1:]
+    else:
+        headline, colour, rest = ("Can't tell what waits", WARN_COLOUR, []) if blind else ("Nothing waiting", "", [])
+    return headline, colour, " · ".join(rest + (["reminders paused"] if paused else []))
 
 
 def _hairline() -> QFrame:
@@ -1557,15 +1547,27 @@ class ClaudePanel(QWidget):
         head = _Handle(self, tip)
         hl = QHBoxLayout(head)
         hl.setContentsMargins(8, 4, 8, 4)
-        kinds = {x.kind for x in cb.actionable(b.waiting)}
-        hl.addWidget(_dot(next((k for k in HEAD_KINDS if k in kinds), cb.KIND_FINISHED)))
-        rich, self.head_text = head_html(b.waiting, b.paused(),     # the pill keeps the client in view too
-                                         cb.current_text(b.current) if self.collapsed and b.current else "",
-                                         blind=bool(b.read_problem))
-        head_label = _label("", bold=True)
-        head_label.setTextFormat(Qt.RichText)
-        head_label.setText(rich)
-        hl.addWidget(head_label, 1)
+        headline, colour, small = head_lines(b.waiting, b.paused(), blind=bool(b.read_problem))
+        self.head_text = headline + (" · " + small if small else "")
+        if self.collapsed:                           # the pill: one line, the headline (and the client you are on)
+            kinds = {x.kind for x in cb.actionable(b.waiting)}
+            hl.addWidget(_dot(next((k for k in HEAD_KINDS if k in kinds), cb.KIND_FINISHED)))
+            extra = [cb.current_text(b.current)] if b.current else []
+            pill = _label("", bold=True)
+            pill.setTextFormat(Qt.RichText)
+            pill.setText(f'<span style="color:{colour or "#f3f3f3"}">{html.escape(headline)}</span>'
+                         + "".join(f'<span style="color:{SEP_COLOUR}"> · </span>{html.escape(x)}' for x in extra)
+                         + ('<span style="color:#a8a8a8"> · paused</span>' if b.paused() else ""))
+            head.setToolTip(self.head_text + "\n" + tip)
+            hl.addWidget(pill, 1)
+        else:                                        # the headline, big, and the rest small under it
+            hl.setContentsMargins(10, 6, 8, 6)
+            col = QVBoxLayout()
+            col.setSpacing(0)
+            col.addWidget(_label(headline, bold=True, size=10.5, colour=colour))
+            if small:
+                col.addWidget(_elided(_label("", name="more", size=8), small, PANEL_W - 90))
+            hl.addLayout(col, 1)
         if b.here:                                   # which computer this list is on; click: its colour
             hl.addWidget(_color_button(self, b.here, b.colors.get(b.here) or cb.computer_color(b.here)))
         if problems:                                 # also in the folded pill

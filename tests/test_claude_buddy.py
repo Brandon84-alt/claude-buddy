@@ -1828,7 +1828,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertEqual(out, {"first_poll": False, "shown": True, "waiting": 0,     # nothing waits, but it says why
                                "lines": [["⚠ " + cb.READ_UNREADABLE]], "head": True,
                                "menu": "⚠ " + cb.READ_UNREADABLE, "enabled": False,
-                               "head_text": "can't tell what waits", "empty": "No chat it can read waits on you",
+                               "head_text": "Can't tell what waits", "empty": "No chat it can read waits on you",
                                "folded": [True, []]})
 
     def test_one_list_with_another_computer(self):

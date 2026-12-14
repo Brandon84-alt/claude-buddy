@@ -91,8 +91,9 @@ It comes and goes with the Claude app: nothing on screen while Claude is closed.
   lights up only on a chat tree that has something for you; otherwise it is dim grey.
 - **What's new stands out.** For its first 15 minutes, a chat's waiting time sits in a small
   tag in its dot's colour (amber: needs you or back from the Desk; blue: to review). Then it
-  turns light grey, and dim after 2 hours. The header is just the counts, each number in its
-  colour: "2 need you · 1 to review · 📌 1 back".
+  turns light grey, and dim after 2 hours. The header says the most urgent count in large
+  text, in its colour ("2 need you"), and the others small and grey under it ("1 to review ·
+  1 working · 1 finished"). Folded, the list keeps only the large line.
 - **Click a chat** to open it in Claude.
 - **Click the ✓** when you are finished with a chat and don't want to answer it. It leaves
   the list, the count and the pop-ups. It comes back only if Claude writes something new in
