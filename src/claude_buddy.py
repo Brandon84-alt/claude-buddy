@@ -1593,12 +1593,14 @@ def open_link(url: str, *, elevated: bool | None = None, startfile=None, popen=N
               platform: str | None = None) -> bool:
     """Open a claude:// link. From an elevated process (the tracker runs as admin) it goes
     through explorer.exe, which hands it to the user's own shell: Claude Desktop is never
-    started elevated. macOS: `open`."""
+    started elevated. The link is passed in quotes: unquoted, explorer.exe reads a link
+    with a path or query (claude://code/continue?session=...) as a folder and opens
+    Documents. A list argument does not quote it (no space in it). macOS: `open`."""
     try:
         if (platform or sys.platform) == "darwin":
             (popen or subprocess.Popen)(["open", url])
         elif is_elevated() if elevated is None else elevated:
-            (popen or subprocess.Popen)(["explorer.exe", url])
+            (popen or subprocess.Popen)('explorer.exe "%s"' % url.replace('"', "%22"))
         else:
             (startfile or os.startfile)(url)
         return True

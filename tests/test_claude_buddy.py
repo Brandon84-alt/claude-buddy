@@ -465,7 +465,12 @@ class MiscTest(unittest.TestCase):
         calls = []
         self.assertTrue(cb.open_link("claude://x", elevated=True, popen=calls.append, startfile=None,
                                      platform="win32"))
-        self.assertEqual(calls, [["explorer.exe", "claude://x"]])
+        self.assertEqual(calls, ['explorer.exe "claude://x"'])
+        # A real chat link, with a query: explorer.exe opens Documents if it is not quoted
+        self.assertTrue(cb.open_link(cb.deep_link("local_abc"), elevated=True, popen=calls.append,
+                                     startfile=None, platform="win32"))
+        self.assertEqual(calls[-1],
+                         'explorer.exe "claude://code/continue?session=local_abc&source=desktop_action"')
         self.assertTrue(cb.open_link("claude://y", elevated=False, startfile=calls.append, platform="win32"))
         self.assertEqual(calls[-1], "claude://y")
 
