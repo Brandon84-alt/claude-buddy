@@ -1754,6 +1754,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "b.tick()\n"
             "texts = lambda w: [l.text() for l in w.findChildren(QLabel)]\n"
             "out = {'tabs': {k: texts(t) for k, t in p.tabs.items()}, 'rows': len(p.rows)}\n"
+            "out['edge'] = [p.edge == cbq.DOT_COLOURS[cb.KIND_NEEDS_YOU]]\n"
             "QTest.mouseClick(p.tabs['projects'], Qt.LeftButton)\n"
             "out['all'] = {'tab': p.tab, 'chips': list(p.chips), 'lines': {k: texts(v) for k, v in p.project_lines.items()},\n"
             "              'rows': len(p.rows)}\n"
@@ -1767,6 +1768,9 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "out['back_to_all'] = sorted(p.project_lines)\n"
             "QTest.mouseClick(p.tabs['waiting'], Qt.LeftButton)\n"
             "out['waiting_again'] = [p.tab, len(p.rows), list(p.chips)]\n"
+            "import dataclasses; b.waiting = [dataclasses.replace(b.waiting[0], kind=cb.KIND_REVIEW)]\n"
+            "b.changed.emit(0)\n"
+            "out['edge'].append(p.edge == cbq.DOT_COLOURS[cb.KIND_REVIEW])\n"
             "b.waiting = []\n"
             "b.changed.emit(0)\n"
             "out['empty_hides'] = p.isVisible()\n"
@@ -1781,7 +1785,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         out = json.loads(p.stdout.strip().splitlines()[-1])
         self.assertEqual(out, {
-            "tabs": {"waiting": ["Waiting 1"], "projects": ["Projects 2"]}, "rows": 1,
+            "tabs": {"waiting": ["Waiting 1"], "projects": ["Projects 2"]}, "rows": 1, "edge": [True, True],
             "all": {"tab": "projects", "chips": ["All", "Contoso", "Fabrikam"], "rows": 0,
                     "lines": {"Contoso": ["Contoso", "1", "10 min", "›"], "Fabrikam": ["Fabrikam", "1 d", "›"]}},
             "contoso": [["●", "Fix the thing", "10 min"]], "opened": [cb.deep_link(self.sid)],
@@ -2001,7 +2005,9 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "other = cbq.ClaudeBuddy(Tray(), integrated=True)\n"
             "q = cbq.ClaudePanel(other)\n"
             "b.tick(); other.tick()\n"
-            "g, s = p.frameGeometry(), app.primaryScreen().availableGeometry()\n"
+            "from PyQt5.QtCore import QRect, QPoint\n"
+            "vis = lambda: QRect(p.frame.mapToGlobal(QPoint(0, 0)), p.frame.size())\n"   # the list, not its shadow
+            "g, s = vis(), app.primaryScreen().availableGeometry()\n"
             "out = {'shown': p.isVisible(), 'rows': len(p.rows), 'other_shown': q.isVisible(),\n"
             "       'other_waiting': len(other.waiting),\n"
             "       'top_right': s.contains(g) and s.right() - g.right() < 20 and g.top() - s.top() == cbq.PANEL_TOP}\n"
@@ -2009,7 +2015,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "out['opened'] = opened\n"
             "def box():\n"
             "    app.processEvents()\n"
-            "    g = p.frameGeometry()\n"
+            "    g = vis()\n"
             "    return [g.width(), g.height(), s.right() - g.right(), g.top() - s.top()]\n"
             "out['open_box'] = box()\n"
             "p.toggle()\n"
@@ -2384,7 +2390,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "line, s = p.line, app.primaryScreen().availableGeometry()\n"
             "g = line.frameGeometry()\n"
             "out['tucked'] = [p.tucked, p.isVisible(), line.isVisible(), g.right() == s.right(), g.width(),\n"
-            "                 g.top() == p.y(), line.colour == cbq.DOT_COLOURS[cb.KIND_NEEDS_YOU]]\n"
+            "                 g.top() == p.y() + cbq.SHADOW, line.colour == cbq.DOT_COLOURS[cb.KIND_NEEDS_YOU]]\n"
             "b.tick()\n"                                   # a poll while put away: still put away
             "out['tucked_after_poll'] = [p.isVisible(), line.isVisible()]\n"
             "where[0] = g.center()\n"

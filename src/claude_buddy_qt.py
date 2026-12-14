@@ -32,7 +32,7 @@ from dataclasses import replace
 
 from PyQt5.QtCore import (QCoreApplication, QDate, QEasingCurve, QLockFile, QObject, QPoint, QPropertyAnimation,
                           QRectF, Qt, QTimer, pyqtSignal)
-from PyQt5.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPixmap
+from PyQt5.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (QApplication, QColorDialog, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFrame,
                              QGraphicsDropShadowEffect, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLayout,
                              QLineEdit, QMenu, QScrollArea, QVBoxLayout, QWidget)
@@ -44,6 +44,10 @@ TOAST_TAG = "claude_buddy"     # tray.last_message_tag after our own balloon
 ASLEEP_POLL_MS = 5000          # while the Claude app is closed: only check whether it opened
 DRAG_MAX_S = 60                # a header press older than this lost its release: the list refreshes again
 
+SURFACE = "#353432"            # the list: a step lighter than Claude's dark window, so it stands out
+BORDER = "#55534e"             # its edge
+SHADOW = 8                     # the soft shadow around it, in pixels (the window is this much bigger)
+EDGE_W = 3                     # the status edge along its top: amber (needs you), blue (to review), none
 PANEL_W = 380                  # list width; the collapsed pill is as wide as its text
 PANEL_MARGIN = 12              # from the right edge of the screen, and from the taskbar
 PANEL_TOP = 12 if cb.MAC else 48   # below the top edge: clears a maximized window's title bar and
@@ -51,42 +55,42 @@ PANEL_TOP = 12 if cb.MAC else 48   # below the top edge: clears a maximized wind
 FONT_FAMILY = "Segoe UI" if os.name == "nt" else ""   # "": the system font
 FONT_SCALE = 4 / 3 if cb.MAC else 1.0                 # macOS points are 72 dpi, Windows 96
 ROW_H = 46                     # one chat row, to fit the list above the taskbar
-DOT_COLOURS = {cb.KIND_NEEDS_YOU: "#fbbf24", cb.KIND_REVIEW: "#60a5fa", cb.KIND_FINISHED: "#8a8a8a",
-               cb.KIND_HANDED: "#a17a1d", cb.KIND_WORKING: "#cbd5e1", cb.KIND_DUE: "#fbbf24"}
+DOT_COLOURS = {cb.KIND_NEEDS_YOU: "#e9b44c", cb.KIND_REVIEW: "#7aa7e0", cb.KIND_FINISHED: "#9c9a92",
+               cb.KIND_HANDED: "#a17a1d", cb.KIND_WORKING: "#d6d3ca", cb.KIND_DUE: "#e9b44c"}
 PIN_MARK = "📌"                 # a chat back from the Desk (in place of its dot)
-AGE_COLOURS = {"recent": "#d4d4d4", "old": "#8a8a8a"}   # a row's waiting time (a new one: its dot's colour)
+AGE_COLOURS = {"recent": "#d6d3ca", "old": "#9c9a92"}   # a row's waiting time (a new one: its dot's colour)
 FRESH_TINT = 46                # alpha (of 255) of a new row's time tag, in its dot's colour
-SEP_COLOUR = "#6b6b6b"         # the "·" between the header's counts
-HAIRLINE = "#2b2b2b"           # between two chat trees
-BAR_IDLE = "#3a3a3a"           # a computer's bar on a tree with nothing for you
+SEP_COLOUR = "#75736c"         # the "·" between the header's counts
+HAIRLINE = "#45443f"           # between two chat trees
+BAR_IDLE = "#4a4945"           # a computer's bar on a tree with nothing for you
 HEAD_KINDS = (cb.KIND_NEEDS_YOU, cb.KIND_REVIEW, cb.KIND_DUE)   # the header's dot: the most urgent of these
 RINGS = (cb.KIND_HANDED, cb.KIND_WORKING)     # a ring, not a dot: nothing for you in that chat now
-GLOW_COLOUR = "#f59e0b"        # the "lit" dot of a chat that needs an answer
+GLOW_COLOUR = "#eaa53a"        # the "lit" dot of a chat that needs an answer
 GLOW_PERIOD_MS = 1800          # one slow breath of that glow
-CLIENT_COLOUR = "#d1d5db"      # Time Tracker's client tag on a chat
+CLIENT_COLOUR = "#d6d3ca"      # Time Tracker's client tag on a chat
 WARN_COLOUR = "#fca5a5"        # "can't read Claude's chats" (cb.read_problem)
 EDGE_LINE_W, EDGE_LINE_H = 7, 56   # edge mode: the line the tucked list leaves on the screen's edge
 EDGE_SHOW_MS = 300             # the pointer resting on that line this long (no button down): the list comes out
 EDGE_HIDE_MS = 1000            # ... and away from the list this long: it tucks away again
 EDGE_POLL_MS = 120             # how often edge mode looks where the pointer is
 EDGE_FADE_MS = 140
-EDGE_IDLE = "#9ca3af"          # the line's colour when nothing is for you (else the most urgent dot's)
+EDGE_IDLE = "#a29f96"          # the line's colour when nothing is for you (else the most urgent dot's)
 INDENT = 14                   # per level of a chat tree
 DESK_ROWS = 6                  # the Desk unfolded under the list: this many rows at most
 PANEL_CSS = """
-QFrame#panel { background: #202020; border: 1px solid #3d3d3d; border-radius: 8px; }
-QLabel { color: #f3f3f3; background: transparent; }
-QLabel#detail, QLabel#age, QLabel#more, QLabel#chevron, QLabel#tick { color: #a8a8a8; }
-QLabel#stale { color: #9a9a9a; }
+QFrame#panel { background: transparent; border: none; }
+QLabel { color: #faf9f5; background: transparent; }
+QLabel#detail, QLabel#age, QLabel#more, QLabel#chevron, QLabel#tick { color: #b8b5ab; }
+QLabel#stale { color: #a29f96; }
 QFrame#row, QFrame#head, QFrame#done, QFrame#later { border-radius: 6px; background: transparent; }
-QFrame#row:hover, QFrame#head:hover, QFrame#later:hover { background: #2f2f2f; }
-QFrame#done:hover { background: #454545; }
+QFrame#row:hover, QFrame#head:hover, QFrame#later:hover { background: #42413d; }
+QFrame#done:hover { background: #4f4e49; }
 QFrame#tab { border-radius: 6px; background: transparent; }
-QFrame#tab:hover { background: #2f2f2f; }
-QFrame#tabon { border-radius: 6px; background: #363636; }
-QFrame#chip { border-radius: 9px; background: #2c2c2c; border: 1px solid #2c2c2c; }
-QFrame#chip:hover { background: #383838; }
-QFrame#chipon { border-radius: 9px; background: #2c2c2c; border: 1px solid #fbbf24; }
+QFrame#tab:hover { background: #42413d; }
+QFrame#tabon { border-radius: 6px; background: #4a4945; }
+QFrame#chip { border-radius: 9px; background: #403f3c; border: 1px solid #403f3c; }
+QFrame#chip:hover { background: #4a4945; }
+QFrame#chipon { border-radius: 9px; background: #57554f; border: 1px solid #6e6c66; }
 """
 
 
@@ -922,7 +926,7 @@ def _indented(row: QWidget, indent: int) -> QWidget:
 
 def _client_tag(client: str) -> QLabel:
     lab = _label(client, name="client", size=7.5)
-    lab.setStyleSheet(f"color: {CLIENT_COLOUR}; border: 1px solid #4b5563; border-radius: 4px; padding: 0px 4px;")
+    lab.setStyleSheet(f"color: {CLIENT_COLOUR}; border: 1px solid #5f5d57; border-radius: 4px; padding: 0px 4px;")
     return lab
 
 
@@ -1187,11 +1191,13 @@ class ClaudePanel(QWidget):
         frame = QFrame()
         frame.setObjectName("panel")
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setContentsMargins(SHADOW, SHADOW, SHADOW, SHADOW)   # room for its shadow (paintEvent)
         outer.setSizeConstraint(QLayout.SetFixedSize)    # the window shrinks and grows with its content
         outer.addWidget(frame)
+        self.frame = frame
+        self.edge = None                         # the status edge's colour, None: no edge
         self.box = QVBoxLayout(frame)
-        self.box.setContentsMargins(6, 6, 6, 6)
+        self.box.setContentsMargins(6, 6 + EDGE_W // 2, 6, 6)
         self.content = None
         state = cb.load_panel_state()
         self.anchor = state["anchor"]            # None: the top-right corner
@@ -1319,7 +1325,7 @@ class ClaudePanel(QWidget):
         kinds = {x.kind for x in cb.actionable(self.buddy.waiting)}
         kind = next((k for k in HEAD_KINDS if k in kinds), None)
         self.line.set_look(DOT_COLOURS[kind] if kind else EDGE_IDLE, side, self._rest_since is not None)
-        x, y, w, h = cb.edge_line_rect(self.y(), _rect(screen.availableGeometry()), side,
+        x, y, w, h = cb.edge_line_rect(self.y() + SHADOW, _rect(screen.availableGeometry()), side,
                                        w=EDGE_LINE_W, h=EDGE_LINE_H)
         self.line.setGeometry(x, y, w, h)
         self.line.show()
@@ -1532,8 +1538,41 @@ class ClaudePanel(QWidget):
         add_version_line(menu, self.buddy)
         menu.exec_(ev.globalPos())
 
+    def paintEvent(self, _ev):
+        """A soft shadow, the raised surface, the status edge along its top, its border."""
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        r = QRectF(self.frame.geometry())
+        for i in range(SHADOW, 0, -1):           # layers that add up: darker near the list
+            p.setBrush(QColor(0, 0, 0, 14))
+            p.drawRoundedRect(r.adjusted(-i, -i + 2, i, i + 2), 8 + i, 8 + i)
+        path = QPainterPath()
+        path.addRoundedRect(r, 8, 8)
+        p.fillPath(path, QColor(SURFACE))
+        if self.edge:
+            p.save()
+            p.setClipPath(path)
+            p.fillRect(QRectF(r.x(), r.y(), r.width(), EDGE_W), QColor(self.edge))
+            p.restore()
+        p.setPen(QPen(QColor(BORDER), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+
+    def _edge_colour(self) -> str | None:
+        """Amber when a chat needs you (or is back from the Desk), blue when one is to review,
+        red when it cannot read the chats, else none."""
+        kinds = {kind for _n, _w, kind in cb.head_counts(self.buddy.waiting)}
+        if kinds & {cb.KIND_NEEDS_YOU, cb.KIND_DUE}:
+            return DOT_COLOURS[cb.KIND_NEEDS_YOU]
+        if cb.KIND_REVIEW in kinds:
+            return DOT_COLOURS[cb.KIND_REVIEW]
+        return WARN_COLOUR if self.buddy.read_problem else None
+
     def _build(self, now: int) -> QWidget:
         b = self.buddy
+        self.edge = self._edge_colour()
+        self.update()
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -1555,9 +1594,9 @@ class ClaudePanel(QWidget):
             extra = [cb.current_text(b.current)] if b.current else []
             pill = _label("", bold=True)
             pill.setTextFormat(Qt.RichText)
-            pill.setText(f'<span style="color:{colour or "#f3f3f3"}">{html.escape(headline)}</span>'
+            pill.setText(f'<span style="color:{colour or "#faf9f5"}">{html.escape(headline)}</span>'
                          + "".join(f'<span style="color:{SEP_COLOUR}"> · </span>{html.escape(x)}' for x in extra)
-                         + ('<span style="color:#a8a8a8"> · paused</span>' if b.paused() else ""))
+                         + ('<span style="color:#b8b5ab"> · paused</span>' if b.paused() else ""))
             head.setToolTip(self.head_text + "\n" + tip)
             hl.addWidget(pill, 1)
         else:                                        # the headline, big, and the rest small under it
@@ -1648,7 +1687,8 @@ class ClaudePanel(QWidget):
         cl = QHBoxLayout(chip)
         cl.setContentsMargins(8, 1, 8, 1)
         cl.setSpacing(4)
-        cl.addWidget(_label(text, name="" if attention or key is None else "more", size=8))
+        cl.addWidget(_label(text, name="" if attention or key is None or key == self.project else "more", size=8,
+                            bold=key == self.project and key is not None))
         if attention:
             cl.addWidget(_label(str(attention), colour=colour, bold=True, size=8))
         chip.clicked.connect(lambda: self.pick_project(key))
@@ -1750,7 +1790,7 @@ class ClaudePanel(QWidget):
         rl.setSpacing(7)
         rl.addWidget(_dot(c.kind, c.doing, False, c.read) if c.kind else _label("○", colour=IDLE_COLOUR, size=8))
         lit = c.kind is not None and not (c.kind == cb.KIND_REVIEW and c.read) and c.kind != cb.KIND_HANDED
-        rl.addWidget(_elided(_label("", colour="" if lit else "#9a9a9a", size=9),
+        rl.addWidget(_elided(_label("", colour="" if lit else "#a29f96", size=9),
                              ("↳ " if c.side else "") + title, PANEL_W - 110), 1)
         rl.addWidget(_label("working" if c.kind == cb.KIND_WORKING else _ago(now, c.activity_ms), name="age", size=8))
         row.clicked.connect(lambda sid=c.desktop_id: self.buddy.open(sid))
@@ -1839,8 +1879,10 @@ class ClaudePanel(QWidget):
         area = _rect(screen.availableGeometry())
         if self.mode == "edge" and anchor is not None:   # against the edge of its side, at its height
             sx, _sy, sw, _sh = area
-            anchor = dict(anchor, x=sx + sw - PANEL_MARGIN if anchor["side"] == "right" else sx + PANEL_MARGIN)
-        self.move(*cb.panel_position(self.width(), self.height(), area, anchor, margin=PANEL_MARGIN, top=PANEL_TOP))
+            inset = PANEL_MARGIN - SHADOW
+            anchor = dict(anchor, x=sx + sw - inset if anchor["side"] == "right" else sx + inset)
+        self.move(*cb.panel_position(self.width(), self.height(), area, anchor,
+                                     margin=PANEL_MARGIN - SHADOW, top=PANEL_TOP - SHADOW))
 
 
 def add_style_menu(menu, panel):
@@ -1885,17 +1927,17 @@ def add_hide_action(menu, panel):
 # The Desk: pinned for later, gone quiet, done this week, in a window of its own
 # --------------------------------------------------------------------------- #
 DESK_CSS = """
-QWidget#desk { background: #1b1b1b; }
+QWidget#desk { background: #262624; }
 QScrollArea, QWidget#deskbody { border: none; background: transparent; }
-QLabel { color: #f3f3f3; background: transparent; }
-QLabel#detail, QLabel#age, QLabel#more, QLabel#tick { color: #a8a8a8; }
-QLabel#section { color: #e5e5e5; }
-QLabel#pill { color: #fcd34d; border: 1px solid #6b5a1e; border-radius: 4px; padding: 0px 6px; }
-QLabel#nodate { color: #a8a8a8; border: 1px solid #3d3d3d; border-radius: 4px; padding: 0px 6px; }
-QFrame#row { border-radius: 6px; background: #232323; }
-QFrame#row:hover { background: #2f2f2f; }
-QFrame#act { border-radius: 4px; border: 1px solid #3d3d3d; background: transparent; }
-QFrame#act:hover { background: #3a3a3a; }
+QLabel { color: #faf9f5; background: transparent; }
+QLabel#detail, QLabel#age, QLabel#more, QLabel#tick { color: #b8b5ab; }
+QLabel#section { color: #ece9e1; }
+QLabel#pill { color: #e9b44c; border: 1px solid #6b5626; border-radius: 4px; padding: 0px 6px; }
+QLabel#nodate { color: #b8b5ab; border: 1px solid #55534e; border-radius: 4px; padding: 0px 6px; }
+QFrame#row { border-radius: 6px; background: #30302e; }
+QFrame#row:hover { background: #42413d; }
+QFrame#act { border-radius: 4px; border: 1px solid #55534e; background: transparent; }
+QFrame#act:hover { background: #4a4945; }
 """
 DESK_W, DESK_H = 520, 620
 
@@ -2153,13 +2195,13 @@ class DeskWindow(QWidget):
 
 PROJECT_WORDS = {cb.KIND_NEEDS_YOU: "needs you", cb.KIND_REVIEW: "to review", cb.KIND_FINISHED: "finished",
                  cb.KIND_WORKING: "working now", cb.KIND_HANDED: "work passed on", cb.KIND_DUE: "back from the Desk"}
-IDLE_COLOUR = "#5f5f5f"        # a chat with nothing for you in the Projects tab
+IDLE_COLOUR = "#807e77"        # a chat with nothing for you in the Projects tab
 
 
 DOCK_CSS = """
-QFrame#dock { background: #202020; border: 1px solid #3d3d3d; }
-QFrame#chip { border-radius: 6px; background: #2a2a2a; }
-QFrame#chip:hover { background: #3a3a3a; }
+QFrame#dock { background: #353432; border: 1px solid #55534e; }
+QFrame#chip { border-radius: 6px; background: #403f3c; }
+QFrame#chip:hover { background: #4a4945; }
 """
 DOCK_ROW_H = 34                # one chat in a side strip
 DOCK_CHIP_W = 170              # one chat in a top or bottom strip

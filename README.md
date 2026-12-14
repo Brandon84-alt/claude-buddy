@@ -94,6 +94,11 @@ It comes and goes with the Claude app: nothing on screen while Claude is closed.
   turns light grey, and dim after 2 hours. The header says the most urgent count in large
   text, in its colour ("2 need you"), and the others small and grey under it ("1 to review ·
   1 working · 1 finished"). Folded, the list keeps only the large line.
+- **It stands out from Claude.** The list uses the warm greys of Claude's dark theme, a step
+  lighter than Claude's window, with a soft shadow. A thin edge along its top says what waits
+  from the corner of your eye: amber when a chat needs you, blue when one is to review, none
+  when nothing does. Amber and blue stay easy to tell apart with red-green colour blindness,
+  and every state also has its own shape or words (a glowing dot, a ring, 📌, ⚠).
 - **Click a chat** to open it in Claude.
 - **Click the ✓** when you are finished with a chat and don't want to answer it. It leaves
   the list, the count and the pop-ups. It comes back only if Claude writes something new in
