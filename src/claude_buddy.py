@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -1011,6 +1012,26 @@ def panel_anchor(x: int, y: int, w: int, screen) -> dict:
     return {"x": x + w if right else x, "y": y, "side": "right" if right else "left"}
 
 
+USUAL_TAU_S = 8 * 3600          # the usual number of chats waiting for you: about the last working day's
+USUAL_STEP_MAX_S = 120          # ... counting only time watched (asleep or closed does not count)
+
+
+def update_usual(usual, n: int, dt_s: float, *, tau_s: float = USUAL_TAU_S,
+                 step_max_s: float = USUAL_STEP_MAX_S) -> float:
+    """The usual number of chats waiting for you, moved toward n after dt_s seconds of
+    watching: an average that slowly forgets (about the last working day). None (no
+    history yet): n."""
+    if not isinstance(usual, (int, float)):
+        return float(n)
+    dt = min(max(dt_s, 0.0), step_max_s)
+    return usual + (n - usual) * (1 - math.exp(-dt / tau_s))
+
+
+def busier_than_usual(n: int, usual, *, at_least: int = 3) -> bool:
+    """At least `at_least` chats wait for you, and at least one more than usual."""
+    return isinstance(usual, (int, float)) and n >= at_least and n >= usual + 1
+
+
 def snap_side(x: int, w: int, screen, *, near: int) -> str | None:
     """"left" or "right" when a list w wide at x is within `near` pixels of that side of
     screen (sx, sy, sw, sh), or past it; else None."""
@@ -1054,7 +1075,7 @@ def load_panel_state(path=None) -> dict:
     <data_dir>/claude_buddy_panel.json; a missing or malformed file is the default:
     top-right corner, not locked, the panel_mode setting, shown."""
     state = {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False,
-             "desk_open": False, "theme": None}
+             "desk_open": False, "theme": None, "usual": None}
     try:
         with open(path or os.path.join(data_dir(), PANEL_FILE), encoding="utf-8-sig") as f:
             raw = json.load(f)
@@ -1076,6 +1097,9 @@ def load_panel_state(path=None) -> dict:
     state["color"] = color if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color) else None
     theme = raw.get("theme")
     state["theme"] = theme if isinstance(theme, str) and re.fullmatch(r"[a-z]{1,16}", theme) else None
+    usual = raw.get("usual")
+    state["usual"] = float(usual) if isinstance(usual, (int, float)) and not isinstance(usual, bool) \
+        and 0 <= usual <= 1000 else None
     state["hidden"] = raw.get("hidden") is True
     state["desk_open"] = raw.get("desk_open") is True
     return state
@@ -1093,7 +1117,8 @@ def save_panel_state(state: dict, path=None) -> bool:
                        "dock": {k: v for k, v in (state.get("dock") or {}).items() if v in DOCK_EDGES},
                        "color": state.get("color"), "hidden": bool(state.get("hidden")),
                        "desk_open": bool(state.get("desk_open")),
-                       "theme": state.get("theme") if isinstance(state.get("theme"), str) else None}, f)
+                       "theme": state.get("theme") if isinstance(state.get("theme"), str) else None,
+                       "usual": round(state["usual"], 3) if isinstance(state.get("usual"), (int, float)) else None}, f)
         os.replace(tmp, path)
         return True
     except OSError:

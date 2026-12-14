@@ -524,17 +524,17 @@ class MiscTest(unittest.TestCase):
         self.assertEqual(cb.panel_position(300, 200, second, far, margin=12, top=48), (1500, 50))  # kept on it
         with tempfile.TemporaryDirectory() as tmp:
             p = os.path.join(tmp, "panel.json")
-            self.assertEqual(cb.load_panel_state(p), {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": None})
+            self.assertEqual(cb.load_panel_state(p), {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": None, "usual": None})
             self.assertTrue(cb.save_panel_state({"anchor": left, "locked": True, "mode": "edge",
                                                  "dock": {"D1": "top", "D2": "nowhere"}, "theme": "light"}, p))
             self.assertEqual(cb.load_panel_state(p), {"anchor": left, "locked": True, "mode": "edge",
-                                                      "dock": {"D1": "top"}, "color": None, "hidden": False, "desk_open": False, "theme": "light"})
+                                                      "dock": {"D1": "top"}, "color": None, "hidden": False, "desk_open": False, "theme": "light", "usual": None})
             with open(p, "w", encoding="utf-8") as f:
                 f.write('{"mode": "ghost"}')                         # saved by 1.17.0: the see-through list
             self.assertEqual(cb.load_panel_state(p)["mode"], "edge")
             with open(p, "w", encoding="utf-8") as f:
                 f.write('{"anchor": {"x": "1", "y": 2, "side": "up"}, "locked": 1, "mode": "sideways", "dock": 3, "hidden": 1, "theme": "<b>"}')
-            self.assertEqual(cb.load_panel_state(p), {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": None})
+            self.assertEqual(cb.load_panel_state(p), {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": None, "usual": None})
             self.assertTrue(cb.save_panel_state({"hidden": True}, p))
             self.assertTrue(cb.load_panel_state(p)["hidden"])
 
@@ -1797,6 +1797,11 @@ class ControllerTest(TempEnv, unittest.TestCase):
         area = (0, 0, 1000, 800)
         self.assertEqual([cb.snap_side(x, 300, area, near=2) for x in (-20, 1, 100, 699, 702)],
                          ["left", "left", None, "right", "right"])
+        self.assertEqual(cb.update_usual(None, 3, 10), 3.0)                   # no history yet: now is usual
+        self.assertEqual(cb.update_usual(2.0, 5, 0), 2.0)
+        self.assertAlmostEqual(cb.update_usual(2.0, 5, 10 ** 6), 2.0125, places=3)   # asleep: counts 2 min only
+        self.assertEqual([cb.busier_than_usual(n, u) for n, u in ((3, None), (3, 1.5), (3, 2.5), (2, 0.0))],
+                         [False, True, False, False])
         script = (
             "import json, sys\n"
             f"sys.path.insert(0, {_SRC!r})\n"
@@ -1817,7 +1822,11 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "b.tick()\n"
             "out = {'pulse': [p._alert_timer.isActive(), p._pulse_at is not None, p._breathe]}\n"
             "QTest.qWait(400)\n"
-            "out['glow'] = p._glow > 0.5\n"
+            "out['glow'] = [p._glow > 0.5, p.head_dot.level == p._glow, p._busy, p._sweep]\n"
+            "cbq.BUSY_MIN, p._usual, p._seen_urgent = 1, 0.0, set()\n"   # one chat, none usually: busier
+            "p.refresh()\n"
+            "QTest.qWait(300)\n"
+            "out['busy'] = [p._busy, p._sweep is not None, p._sweeps_left]\n"
             "s = app.primaryScreen().availableGeometry()\n"
             "p.drag_start(); p.move(s.right() - p.width() + cbq.SHADOW + 10, 200); p.drag_end(True)\n"
             "out['snapped'] = [p.mode, p.anchor['side'], p.tucked, cb.load_panel_state()['mode']]\n"
@@ -1833,7 +1842,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "b.pause(60)\n"
             "p._seen_urgent, p._pulse_at = set(), None\n"
             "p.refresh()\n"
-            "out['paused'] = [p._pulse_at is None, p._breathe]\n"
+            "out['paused'] = [p._pulse_at is None, p._breathe, p._busy]\n"
             "b.stop()\n"
             "print(json.dumps(out))\n")
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
@@ -1841,12 +1850,13 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         out = json.loads(p.stdout.strip().splitlines()[-1])
         self.assertEqual(out, {
-            "pulse": [True, True, True], "glow": True,                 # a chat needs you: pulses, then breathes
+            "pulse": [True, True, True], "glow": [True, True, False, None],   # pulses, then breathes; no sweep
+            "busy": [True, True, 2],                                   # busier than usual: the bar's light sweeps
             "snapped": ["edge", "right", False, "edge"],               # pushed against the side: tucks there
             "floats": ["floating", "floating"],                        # dragged well away: floats again
             "colours": ["Claude dark", "Claude orange", "Light", "Midnight"],
             "light": ["light", "#b7791f", True, "light"], "unknown": ["claude", "#e9b44c"],
-            "paused": [True, False]})                                  # reminders paused: no pulse
+            "paused": [True, False, False]})                                  # reminders paused: no pulse
 
     def test_panel_shows_why_chats_may_be_missing(self):
         with open(self.session_path, "w", encoding="utf-8") as f:
@@ -2145,12 +2155,12 @@ class ControllerTest(TempEnv, unittest.TestCase):
         x, y, folded = out["dragged"]
         self.assertEqual((out["moved_by"], folded), ([-300, 200], False))   # a drag moves, does not fold
         anchor = {"x": x, "y": y, "side": "left"}                          # dropped in the left half
-        self.assertEqual(out["saved"], {"anchor": anchor, "locked": False, "mode": "floating", "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": "claude"})
+        self.assertEqual(out["saved"], {"anchor": anchor, "locked": False, "mode": "floating", "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": "claude", "usual": 1.0})
         self.assertEqual(out["folded_at"], [x, y])                         # folds against its left edge
         self.assertEqual(out["restart_anchor"], anchor)                    # still there after a restart
         self.assertEqual(out["locked_drag"], [x, y, False])                # locked: no move, no fold
         self.assertEqual(out["reset_box"], out["open_box"])                # back to the top-right corner
-        self.assertEqual(out["saved_after_reset"], {"anchor": None, "locked": True, "mode": "floating", "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": "claude"})
+        self.assertEqual(out["saved_after_reset"], {"anchor": None, "locked": True, "mode": "floating", "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": "claude", "usual": 1.0})
         self.assertEqual(out["pressed"], [True, True, True])               # not rebuilt under the mouse
         self.assertEqual(out["release_lost"], [False, False])              # a lost release no longer freezes it
         self.assertEqual(len(out["logged"]), 1)                            # the same error once an hour

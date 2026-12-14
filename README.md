@@ -99,9 +99,12 @@ It comes and goes with the Claude app: nothing on screen while Claude is closed.
   from the corner of your eye: amber when a chat needs you, blue when one is to review, none
   when nothing does. Amber and blue stay easy to tell apart with red-green colour blindness,
   and every state also has its own shape or words (a glowing dot, a ring, 📌, ⚠).
-- **It catches your eye.** When a chat starts waiting for you, the list's top edge and border
-  pulse 3 times (about 3 seconds). While a chat needs you, the edge then breathes slowly.
-  Not while reminders are paused.
+- **It catches your eye.** When a chat starts waiting for you, the dot before the header's
+  large count grows and sends out a ring, 3 times (about 3 seconds); while a chat needs you,
+  it then breathes slowly. The list itself stays still. Claude Buddy learns how many chats
+  usually wait for you (an average of about the last working day, kept on this computer):
+  when at least 3 wait and more than usual, a light also sweeps the top bar, 3 times, then
+  once every 8 seconds while it stays so. Not while reminders are paused.
 - **Colours.** Right-click the list, then Colours: Claude dark (the default), Claude orange
   (needs you in Claude's own orange; harder to tell apart with red-green colour blindness),
   Light, or Midnight (near black, more contrast). Each computer keeps its own choice.
