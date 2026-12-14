@@ -268,7 +268,7 @@ class ReadProblemTest(unittest.TestCase):
             self.assertEqual(check.update(sc, self.now + 10 * MIN), cb.READ_NOT_FOUND)   # two looks agree
             self.assertIsNone(check.update(sc, self.now + 20 * MIN))
 
-    def test_other_computers_problems(self):
+    def test_other_computers_problems_are_listed_while_they_are_on(self):
         with tempfile.TemporaryDirectory() as tmp:
             for name, label, age, read in (("CPC-X", "Cloud PC", MIN, cb.READ_NO_STATUS),
                                            ("Old-Mac", "Mac", 30 * MIN, cb.READ_UNREADABLE),
@@ -277,6 +277,103 @@ class ReadProblemTest(unittest.TestCase):
                     json.dump({"machine": name, "label": label, "updated_ms": NOW - age,
                                "status": {"update": "up to date", "read": read}}, f)
             self.assertEqual(cb.remote_read_problems(tmp, "Here", NOW), [("Cloud PC", cb.READ_NO_STATUS)])
+
+
+def _chat_meta(sid, cwd, *, ago_min=10, parent=None, archived=False, cli=None, title=None):
+    now = int(time.time() * 1000)
+    return cb.SessionMeta(sid, archived, 0, None, title or sid, parent, now - ago_min * MIN, 0,
+                          now - (ago_min + 5) * MIN, cwd=cwd, cli_id=cli or "cli_" + sid)
+
+
+class ProjectTest(unittest.TestCase):
+    """The Projects window: each chat under the folder it works in."""
+
+    def test_folders_under(self):
+        self.assertEqual(cb.folders_under("/w/Clients/Contoso/notes.md", "/w/Clients"), ["Contoso"])
+        self.assertEqual(cb.folders_under("cat /w/Clients/a.md /w/Clients/.git/x /w/Clients/_old/y", "/w/Clients/"), [])
+        self.assertEqual(cb.folders_under("cd /w/Clients/Contoso\\ Ltd/ && ls", "/w/Clients"), ["Contoso Ltd"])
+        self.assertEqual(cb.folders_under('Get-Item "c:/w/clients/Fabrikam/x.txt"; dir C:\\W\\Clients\\Northwind\\',
+                                          "C:\\W\\Clients"), ["Fabrikam", "Northwind"])
+        self.assertEqual(cb.folders_under("/elsewhere/Contoso/x", "/w/Clients"), [])
+        self.assertEqual(cb.folders_under(None, "/w"), [])
+
+    def test_repo_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "northwind-app")
+            os.makedirs(os.path.join(repo, ".git"))
+            os.makedirs(os.path.join(repo, "src"))
+            self.assertEqual(cb.repo_root(os.path.join(repo, "src")), repo)
+            self.assertEqual(cb.repo_root(os.path.join(repo, ".claude", "worktrees", "fix-1a2b")), repo)
+            wt = os.path.join(tmp, "elsewhere", "wt")
+            os.makedirs(wt)
+            with open(os.path.join(wt, ".git"), "w", encoding="utf-8") as f:
+                f.write(f"gitdir: {repo}{os.sep}.git{os.sep}worktrees{os.sep}wt\n")
+            self.assertEqual(cb.repo_root(wt), repo)
+            plain = os.path.join(tmp, "Clients")
+            os.makedirs(plain)
+            self.assertIsNone(cb.repo_root(plain))
+            self.assertIsNone(cb.repo_root(None))
+            self.assertIsNone(cb.repo_root("Dev\\\\x"))         # relative, or another system's path: never "."
+
+    def test_work_folders_reads_the_end_then_what_is_added(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = os.path.join(tmp, "Clients")
+            os.makedirs(cwd)
+            path = os.path.join(tmp, "t.jsonl")
+
+            def call(folder, name="Read"):
+                return json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": name, "id": "x",
+                     "input": {"file_path": os.path.join(cwd, folder, "a.md"), "note": os.path.join(cwd, folder)}}]}}) + "\n"
+
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(call("Fabrikam") * 50)              # long ago: before the end it reads
+                f.write(json.dumps({"type": "user", "message": {"content": "x" * 300}}) + "\n")
+                f.write(call("Contoso") * 2)
+            s = _chat_meta("local_a", cwd, cli="cli_a")
+            wf = cb.WorkFolders(find=lambda cli: path if cli == "cli_a" else None, tail=600)
+            self.assertGreater(wf.poll([s], int(time.time() * 1000)), 0)
+            self.assertEqual(wf.counts["cli_a"], {"Contoso": 2})   # one count per tool call
+            self.assertEqual(wf.folder("cli_a"), "Contoso")
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(call("Northwind") * 3 + '{"type": "assistant", "mess')   # the last line still being written
+            wf.poll([s], int(time.time() * 1000))
+            self.assertEqual((wf.folder("cli_a"), wf.counts["cli_a"]["Northwind"]), ("Northwind", 3))
+            self.assertEqual(wf.poll([s], int(time.time() * 1000)), 0)       # nothing new
+            self.assertIsNone(wf.folder("cli_none"))
+            repo = os.path.join(tmp, "repo")
+            os.makedirs(os.path.join(repo, ".git"))
+            asked = []
+            cb.WorkFolders(find=lambda cli: asked.append(cli)).poll(
+                [_chat_meta("local_r", repo), _chat_meta("local_old", cwd, ago_min=8 * 24 * 60)], int(time.time() * 1000))
+            self.assertEqual(asked, [])                    # a repository's chats, and old ones: nothing to read
+
+    def test_project_groups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clients, other = os.path.join(tmp, "Clients"), os.path.join(tmp, "Copy", "Clients")
+            repo = os.path.join(tmp, "northwind-app")
+            os.makedirs(os.path.join(repo, ".git"))
+            sessions = [_chat_meta("local_a", clients, ago_min=12, title="Invoice export"),
+                        _chat_meta("local_side", clients, ago_min=5, parent="local_a", title="Check the totals"),
+                        _chat_meta("local_b", other, ago_min=30, title="Renewal"),
+                        _chat_meta("local_r", os.path.join(repo, ".claude", "worktrees", "x"), ago_min=60),
+                        _chat_meta("local_none", clients, ago_min=90),
+                        _chat_meta("local_scratch", os.path.join(tmp, "scratch-2026-01-01-1"), ago_min=95),
+                        _chat_meta("local_nocwd", None, ago_min=96),
+                        _chat_meta("local_arch", clients, archived=True),
+                        _chat_meta("local_old", clients, ago_min=8 * 24 * 60)]
+            folder = {"cli_local_a": "Contoso", "cli_local_b": "contoso", "cli_local_old": "Fabrikam"}.get
+            listed = {"local_a": _w("local_a"), "local_b": replace(_w("local_b", kind=cb.KIND_REVIEW), read=True)}
+            groups = cb.project_groups(sessions, folder, listed, int(time.time() * 1000))
+            self.assertEqual([(g.name, [c.desktop_id for c in g.chats]) for g in groups],
+                             [("Contoso", ["local_a", "local_side", "local_b"]),     # side chat under its parent
+                              ("northwind-app", ["local_r"]), ("Clients", ["local_none"]),
+                              ("Scratch", ["local_scratch"]), ("No folder", ["local_nocwd"])])
+            contoso = groups[0]
+            self.assertEqual([(c.kind, c.side, c.read) for c in contoso.chats],
+                             [(cb.KIND_NEEDS_YOU, False, False), (None, True, False), (cb.KIND_REVIEW, False, True)])
+            self.assertEqual(cb.project_head(contoso), "Contoso · 3 chats · 1 needs you")
+            self.assertEqual(cb.project_head(groups[1]), "northwind-app · 1 chat")
 
 
 class ReminderTest(unittest.TestCase):
@@ -1623,6 +1720,55 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertEqual(logged, [f"reading Claude's chats ({cb.VERSION}): {cb.READ_UNREADABLE}",
                                   f"reading Claude's chats ({cb.VERSION}): works again"])
         buddy.stop()
+
+    def test_projects_window(self):
+        proj = os.path.join(self.tmp, "claude-cfg", "projects", "C--Dev-x")
+        os.makedirs(proj)
+        with open(os.path.join(proj, self.session["cliSessionId"] + ".jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Edit", "id": "t1",
+                 "input": {"file_path": "C:\\Dev\\x\\Contoso\\notes.md"}}]}}) + "\n")
+        script = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {_SRC!r})\n"
+            "from PyQt5.QtCore import QObject, Qt, pyqtSignal\n"
+            "from PyQt5.QtTest import QTest\n"
+            "from PyQt5.QtWidgets import QApplication, QMenu\n"
+            "app = QApplication([])\n"
+            "import claude_buddy as cb, claude_buddy_qt as cbq\n"
+            "cb.claude_in_front = lambda exe=None: False\n"
+            "cb.claude_app_open = lambda **k: True\n"
+            "opened = []\n"
+            "cb.open_link = lambda url, **k: opened.append(url) or True\n"
+            "class Tray(QObject):\n"
+            "    messageClicked = pyqtSignal()\n"
+            "    def showMessage(self, *a): pass\n"
+            "    def icon(self): return None\n"
+            "b = cbq.ClaudeBuddy(Tray(), integrated=False)\n"
+            "b.has_lock()\n"
+            "p = cbq.ClaudePanel(b)\n"
+            "b.tick()\n"
+            "QTest.mouseClick(p.projects_line, Qt.LeftButton)\n"
+            "w = b.projects_window\n"
+            "out = {'shown': w.isVisible(), 'title': w.windowTitle(), 'rows': {k: len(v) for k, v in w.rows.items()}}\n"
+            "QTest.mouseClick(w.rows['Contoso'][0], Qt.LeftButton)\n"
+            "out['opened'] = opened\n"
+            "QTest.mouseClick(w.heads['Contoso'], Qt.LeftButton)\n"
+            "app.processEvents()\n"
+            "out['folded'] = {k: len(v) for k, v in w.rows.items()}\n"
+            "b.tick()\n"
+            "out['stays_folded'] = {k: len(v) for k, v in w.rows.items()}\n"
+            "m = QMenu(); b.fill_menu(m)\n"
+            "out['menu'] = [a.text() for a in m.actions() if 'Projects' in a.text()]\n"
+            "b.stop()\n"
+            "print(json.dumps(out))\n")
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        p = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(out, {"shown": True, "title": "Claude Buddy · Projects", "rows": {"Contoso": 1},
+                               "opened": [cb.deep_link(self.sid)], "folded": {"Contoso": 0},
+                               "stays_folded": {"Contoso": 0}, "menu": ["Open Projects: your chats by folder"]})
 
     def test_panel_shows_why_chats_may_be_missing(self):
         with open(self.session_path, "w", encoding="utf-8") as f:

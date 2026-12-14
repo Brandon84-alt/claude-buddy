@@ -2472,6 +2472,242 @@ class TimeLog:
 
 
 # --------------------------------------------------------------------------- #
+# Projects: the chats of the last days, by the folder they work in
+# --------------------------------------------------------------------------- #
+PROJECT_DAYS = 7                 # the Projects window: chats active this many days back
+PROJECT_TAIL = 512 * 1024        # a transcript first seen: only its end is read (where it works now)
+PROJECT_READ_BYTES = 2 << 20     # transcript read per poll at most
+PROJECT_BUDGET_S = 0.010         # ... and reading stops after this long
+PROJECT_ROOT_TTL_S = 600         # how long a folder's "is it a git repository" answer is kept
+_WORKTREE_RE = re.compile(r"^(.+?)[\\/]+\.claude[\\/]+worktrees[\\/]+[^\\/]+")
+_FOLDER_CHARS = r"([^\\/\r\n\"'<>|*?`$]*?[^\\/\s\"'<>|*?`$])(?=[\\/])"   # a folder name, then a separator
+                                                                         # (a file alone is not one, nor "a.md /next")
+_ROOTS: dict = {}
+
+
+def repo_root(cwd: str | None, *, now_s: float | None = None) -> str | None:
+    """The git repository a folder is in: the folder holding .git, at most 6 levels up; for a
+    worktree (Claude's .claude/worktrees/<name>, or a .git file naming its main repository)
+    the main one. None: not in one. Kept PROJECT_ROOT_TTL_S. Never raises."""
+    if not cwd:
+        return None
+    now_s = time.time() if now_s is None else now_s
+    hit = _ROOTS.get(cwd)
+    if hit and now_s - hit[1] < PROJECT_ROOT_TTL_S:
+        return hit[0]
+    root = None
+    m = _WORKTREE_RE.match(cwd)
+    try:
+        if m:
+            root = m.group(1)
+        elif os.path.isabs(cwd):                 # never against the folder Claude Buddy runs in
+            p = Path(cwd)
+            for d in [p, *p.parents][:7]:
+                git = d / ".git"
+                if git.is_dir():
+                    root = str(d)
+                    break
+                if git.is_file():
+                    text = git.read_text(encoding="utf-8", errors="replace")[:1000]
+                    main = re.search(r"gitdir:\s*(.+?)[\\/]+\.git[\\/]+worktrees[\\/]", text)
+                    root = main.group(1).strip() if main else str(d)
+                    break
+    except OSError:
+        root = None
+    _ROOTS[cwd] = (root, now_s)
+    return root
+
+
+def _base_name(path: str) -> str:
+    return re.split(r"[\\/]+", path.rstrip("\\/"))[-1] or path
+
+
+def folders_under(text: str, cwd: str) -> list:
+    """The names of the folders right under `cwd` that `text` (a tool call's argument) goes
+    into: '.../Clients/Contoso/notes.md' with cwd '.../Clients' gives ['Contoso']. A file
+    right in cwd is not a folder; names starting with '.' or '_' are left out."""
+    parts = [x for x in re.split(r"[\\/]+", cwd.rstrip("\\/")) if x]
+    if not parts or not isinstance(text, str):
+        return []
+    lead = r"[\\/]+" if cwd[:1] in "\\/" else ""
+    rx = re.compile(lead + r"[\\/]+".join(re.escape(x) for x in parts) + r"[\\/]+" + _FOLDER_CHARS, re.I)
+    return [f.strip() for f in rx.findall(text.replace("\\ ", " ")) if f.strip()[:1].isalnum()]
+
+
+class WorkFolders:
+    """Which folder each chat works in, under the folder it was started in: counted from its
+    tool calls' arguments (a file read or edited, a command's path), for the Projects window.
+    Its transcript is read from PROJECT_TAIL before its end the first time, then what is
+    added; PROJECT_READ_BYTES and PROJECT_BUDGET_S per poll at most. In memory only (a restart
+    reads the ends again). Chats in a git repository are not read: the repository is their
+    project. Never raises."""
+
+    def __init__(self, *, find=None, dirs=None, tail: int = PROJECT_TAIL, read_bytes: int = PROJECT_READ_BYTES,
+                 budget_s: float = PROJECT_BUDGET_S):
+        self.find = find or (lambda cli: find_transcript(cli, dirs))
+        self.tail, self.read_bytes, self.budget_s = tail, read_bytes, budget_s
+        self.files: dict = {}                    # {cli: {"path", "pos"}}
+        self.counts: dict = {}                   # {cli: {folder name: tool calls}}
+
+    def folder(self, cli: str | None) -> str | None:
+        """The folder its tool calls went into most, None: none yet."""
+        c = self.counts.get(cli) if cli else None
+        return max(sorted(c), key=lambda k: c[k]) if c else None
+
+    def poll(self, sessions, now_ms: int, *, days: float = PROJECT_DAYS) -> int:
+        """Read what is new in the transcripts of the chats active in the last `days` that are
+        not in a git repository, newest first; bytes read."""
+        used, deadline = 0, time.perf_counter() + self.budget_s
+        todo = sorted((s for s in sessions if s.cli_id and s.cwd and not s.archived
+                       and now_ms - max(s.activity_ms, s.created_ms) <= days * 24 * H
+                       and repo_root(s.cwd) is None), key=lambda s: -s.activity_ms)
+        for s in todo:
+            if used >= self.read_bytes or time.perf_counter() >= deadline:
+                break
+            try:
+                used += self._read(s, self.read_bytes - used, deadline)
+            except Exception:
+                continue                         # locked, gone, or odd: the next poll
+        return used
+
+    def _read(self, s, budget: int, deadline: float) -> int:
+        f = self.files.get(s.cli_id)
+        if f is None or not f.get("path"):
+            path = self.find(s.cli_id)
+            if not path:
+                return 0
+            f = self.files[s.cli_id] = {"path": path, "pos": None}
+        size = os.path.getsize(f["path"])
+        if f["pos"] is None or size < f["pos"]:
+            f["pos"] = max(0, size - self.tail)
+            if f["pos"]:
+                f["skip_line"] = True            # it starts mid-line
+        if size <= f["pos"]:
+            return 0
+        used = 0
+        counts = self.counts.setdefault(s.cli_id, {})
+        with open(f["path"], "rb") as fh:
+            fh.seek(f["pos"])
+            while used < budget and time.perf_counter() < deadline:
+                raw = fh.readline()
+                if not raw.endswith(b"\n"):
+                    break                        # still being written: the next poll
+                used += len(raw)
+                f["pos"] += len(raw)
+                if f.pop("skip_line", False) or b'"tool_use"' not in raw:
+                    continue
+                for name in self._folders(raw, s.cwd):
+                    counts[name] = counts.get(name, 0) + 1
+        return used
+
+    @staticmethod
+    def _folders(raw: bytes, cwd: str) -> list:
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            return []
+        msg = d.get("message") if isinstance(d, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        out = []
+        for c in content if isinstance(content, list) else []:
+            if isinstance(c, dict) and c.get("type") == "tool_use" and isinstance(c.get("input"), dict):
+                names = set()
+                for v in c["input"].values():
+                    names.update(folders_under(v, cwd) if isinstance(v, str) else [])
+                out += sorted(names)             # once per tool call
+        return out
+
+
+@dataclass(frozen=True)
+class ProjectChat:
+    desktop_id: str
+    title: str | None
+    kind: str | None             # what it is in the list (KIND_*), None: nothing for you there
+    activity_ms: int
+    side: bool = False           # started from another chat of the same project
+    read: bool = False           # KIND_REVIEW, opened since
+    doing: str | None = None     # KIND_WORKING: what it is doing (an ACTIVITIES key)
+
+
+@dataclass(frozen=True)
+class Project:
+    name: str
+    chats: tuple                 # ProjectChat, newest first (a side chat right under its parent)
+    activity_ms: int             # its newest chat's
+
+
+def chat_projects(sessions, folder_of, now_ms: int) -> dict:
+    """{chat id: project name} of these chats: the git repository it runs in (a worktree: its
+    main one); else the folder it works in under the folder it was started in (folder_of(cli
+    id)); else the project of the chat it was started from; else the folder it was started in
+    ('Scratch' for the app's scratch folders, 'No folder' without one)."""
+    by_id = {s.desktop_id: s for s in sessions}
+    out: dict = {}
+
+    def project(sid, depth=0):
+        if sid in out:
+            return out[sid]
+        s = by_id.get(sid)
+        if s is None or depth > 20:
+            return None
+        root = repo_root(s.cwd)
+        name = _base_name(root) if root else folder_of(s.cli_id)
+        if name is None and s.parent and s.parent != sid:
+            name = project(s.parent, depth + 1)
+        if name is None:
+            base = _base_name(s.cwd) if s.cwd else None
+            name = "Scratch" if base and base.lower().startswith("scratch-") else (base or "No folder")
+        out[sid] = name
+        return name
+
+    for s in sessions:
+        project(s.desktop_id)
+    return out
+
+
+def project_groups(sessions, folder_of, listed: dict, now_ms: int, *, days: float = PROJECT_DAYS) -> list:
+    """[Project] of this computer's chats active in the last `days` (archived ones left out),
+    the project with the newest chat first. `listed`: {chat id: Waiting} of what the list
+    shows (its kind: needs you, review, working...). Projects of the same name are one
+    (two copies of a folder, synced to two places)."""
+    names = chat_projects(sessions, folder_of, now_ms)
+    recent = [s for s in sessions if not s.archived and now_ms - max(s.activity_ms, s.created_ms) <= days * 24 * H]
+    groups: dict = {}
+    for s in recent:
+        key = names.get(s.desktop_id, "No folder")
+        groups.setdefault(key.casefold(), (key, []))[1].append(s)
+    out = []
+    for name, members in groups.values():
+        ids = {s.desktop_id for s in members}
+        newest = sorted(members, key=lambda s: -max(s.activity_ms, s.created_ms))
+        order = []
+        for s in newest:                         # a side chat right under its parent, when both are here
+            if s.parent in ids and s.parent != s.desktop_id:
+                continue
+            order.append((s, False))
+            order += [(k, True) for k in newest if k.parent == s.desktop_id and k.desktop_id != s.desktop_id]
+        order += [(s, True) for s in newest if s.parent in ids and all(s is not o for o, _ in order)]
+        chats = []
+        for s, side in order:
+            w = listed.get(s.desktop_id)
+            chats.append(ProjectChat(s.desktop_id, s.title, w.kind if w else None, max(s.activity_ms, s.created_ms),
+                                     side, bool(w and w.read), w.activity if w else None))
+        chats = tuple(chats)
+        out.append(Project(name, chats, max(c.activity_ms for c in chats)))
+    return sorted(out, key=lambda p: -p.activity_ms)
+
+
+def project_head(p: Project) -> str:
+    """'Contoso · 3 chats · 1 needs you · 1 to review'."""
+    n = len(p.chats)
+    need = sum(1 for c in p.chats if c.kind in (KIND_NEEDS_YOU, KIND_DUE))
+    review = sum(1 for c in p.chats if c.kind == KIND_REVIEW and not c.read)
+    busy = sum(1 for c in p.chats if c.kind == KIND_WORKING)
+    return " · ".join([p.name, f"{n} chat{'s' if n != 1 else ''}"] + ([f"{need} need{'s' if need == 1 else ''} you"] if need else [])
+                      + ([f"{review} to review"] if review else []) + ([f"{busy} working"] if busy else []))
+
+
+# --------------------------------------------------------------------------- #
 # Reminder rules
 # --------------------------------------------------------------------------- #
 @dataclass
