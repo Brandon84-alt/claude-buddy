@@ -81,6 +81,12 @@ QLabel#stale { color: #9a9a9a; }
 QFrame#row, QFrame#head, QFrame#done, QFrame#later { border-radius: 6px; background: transparent; }
 QFrame#row:hover, QFrame#head:hover, QFrame#later:hover { background: #2f2f2f; }
 QFrame#done:hover { background: #454545; }
+QFrame#tab { border-radius: 6px; background: transparent; }
+QFrame#tab:hover { background: #2f2f2f; }
+QFrame#tabon { border-radius: 6px; background: #363636; }
+QFrame#chip { border-radius: 9px; background: #2c2c2c; border: 1px solid #2c2c2c; }
+QFrame#chip:hover { background: #383838; }
+QFrame#chipon { border-radius: 9px; background: #2c2c2c; border: 1px solid #fbbf24; }
 """
 
 
@@ -157,7 +163,6 @@ class ClaudeBuddy(QObject):
         self.remote_read: list = []            # [(label, why)] of the other computers that cannot
         self._read_told = None                 # the problem already popped up (once per run)
         self.work = cb.WorkFolders()           # which folder each chat works in (the Projects window)
-        self.projects_window = None            # made on first open
         self.panel = None                      # the ClaudePanel its host made, for the mode in fill_menu
         self.update_status = ""                # the standalone app's last auto-update check, in words
         self.update_checked_ms = 0             # ... and when it ran
@@ -482,10 +487,10 @@ class ClaudeBuddy(QObject):
         self.desk.present()
 
     def open_projects(self):
-        """The Projects window: this computer's chats of the last days, by the folder they work in."""
-        if self.projects_window is None:
-            self.projects_window = ProjectsWindow(self)
-        self.projects_window.present()
+        """The list, on its Projects tab: this computer's chats of the last days, by the folder
+        they work in."""
+        if self.panel is not None:
+            self.panel.show_tab("projects")
 
     def project_list(self, now: int | None = None) -> list:
         """[cb.Project] for the Projects window, each chat with what the list shows of it."""
@@ -562,7 +567,7 @@ class ClaudeBuddy(QObject):
                 act.triggered.connect(lambda _=False, sid=sid: self.open(sid))
         menu.addSeparator()
         menu.addAction(self.desk_line().replace("Desk", "Open the Desk", 1)).triggered.connect(self.open_desk)
-        menu.addAction("Open Projects: your chats by folder").triggered.connect(self.open_projects)
+        menu.addAction("Projects: your chats by folder").triggered.connect(self.open_projects)
         if self.hidden:
             menu.addSeparator()
             menu.addAction(bring_back_text(len(self.hidden))).triggered.connect(self.bring_back)
@@ -825,6 +830,20 @@ def _focus_line(buddy, width: int, size: float = 8.5) -> QWidget:
     return line
 
 
+def _ago(now: int, ms: int) -> str:
+    """'now' under a minute, else cb.age_text ('12 min', '2h 05m', '3 d')."""
+    return "now" if now - ms < cb.MIN else cb.age_text(now - ms)
+
+
+def _count_pill(n: int, colour: str) -> QLabel:
+    """A small count in a dot's colour, on a dark tint of it (the Projects tab)."""
+    c = QColor(colour)
+    lab = _label(str(n), bold=True, size=7.5)
+    lab.setStyleSheet(f"color: {c.name()}; background: rgba({c.red()}, {c.green()}, {c.blue()}, 50);"
+                      " border-radius: 7px; padding: 0px 6px;")
+    return lab
+
+
 def _read_line(who: str | None, text: str, width: int, size: float = 8) -> QWidget:
     """'⚠ Claude's chat files changed: Claude Buddy can't read them' (cb.read_problem), here or on
     another computer ('⚠ Cloud PC: ...'): why chats waiting on you may be missing from the list."""
@@ -836,20 +855,6 @@ def _read_line(who: str | None, text: str, width: int, size: float = 8) -> QWidg
     lab.setWordWrap(True)
     lab.setFixedWidth(width)
     ll.addWidget(lab, 1)
-    return line
-
-
-def _projects_line(buddy, width: int, size: float = 8.5) -> QWidget:
-    """'▦ Projects ›' at the bottom of the list: a click opens the Projects window."""
-    line = _Clickable("later", "Your chats of the last days, by the folder they work in.\nClick to open the "
-                               "Projects window.")
-    ll = QHBoxLayout(line)
-    ll.setContentsMargins(8, 3, 8, 3)
-    ll.setSpacing(6)
-    ll.addWidget(_label("▦", name="more", size=size))
-    ll.addWidget(_elided(_label("", name="more", bold=True, size=size), "Projects", width - 60), 1)
-    ll.addWidget(_label("›", name="chevron", size=size))
-    line.clicked.connect(buddy.open_projects)
     return line
 
 
@@ -1219,7 +1224,12 @@ class ClaudePanel(QWidget):
         self._drag_at = 0.0                      # ... and when (time.monotonic)
         self.desk_line = None                   # the line that opens the Desk, for tests
         self.focus_line = None                   # "7 on the go, more than 6", for tests
-        self.projects_line = None                # "▦ Projects ›", for tests
+        self.tab = "waiting"                     # the list's tab: "waiting" (as always) or "projects"
+        self.project = None                      # Projects tab: the project picked (casefolded name), None: all
+        self.tabs: dict = {}                     # {tab: its button}, for tests
+        self.chips: dict = {}                    # Projects tab: {project name or "All": its chip}, for tests
+        self.project_lines: dict = {}            # ... all of them: {project name: its line}, for tests
+        self.project_rows: list = []             # ... one of them: its chats' rows, for tests
         self.warn_lines: list = []               # "⚠ Claude's chat files changed: ...", for tests
         self._stale = False                      # a poll came in during that press
         buddy.panel = self
@@ -1231,8 +1241,27 @@ class ClaudePanel(QWidget):
         client you are on (here or on your other computer); not in docked mode (the strips),
         nor while the user has hidden it."""
         b = self.buddy
-        return bool(b.settings.panel and not self.list_hidden and self.mode != "docked" and b.holds_lock()
-                    and (b.waiting or b.later or b.quiet or b.current or b.remote_current or b.read_lines()))
+        projects = self.tab == "projects"
+        return bool(b.settings.panel and not self.list_hidden and (self.mode != "docked" or projects)
+                    and b.holds_lock()
+                    and (projects or b.waiting or b.later or b.quiet or b.current or b.remote_current
+                         or b.read_lines()))
+
+    def show_tab(self, tab: str):
+        """The list on this tab ("waiting" or "projects"), shown and unfolded."""
+        self.tab = tab if tab in ("waiting", "projects") else "waiting"
+        if tab == "projects" and self.list_hidden:
+            self.set_hidden(False)
+        self.collapsed = False
+        if self.mode == "edge" and self.tucked:
+            self.reveal()
+            return
+        self.refresh()
+
+    def pick_project(self, key: str | None):
+        """Projects tab: one project's chats (its casefolded name), or all the projects (None)."""
+        self.project = key
+        self.refresh()
 
     def set_hidden(self, on: bool):
         """Hide the list (and the docked strips) until shown again from the tray or menu bar
@@ -1491,7 +1520,7 @@ class ClaudePanel(QWidget):
         else:
             menu.addAction(self.buddy.desk_line().replace("Desk", "Open the Desk", 1)).triggered.connect(
                 self.buddy.open_desk)
-            menu.addAction("Open Projects: your chats by folder").triggered.connect(self.buddy.open_projects)
+            menu.addAction("Projects: your chats by folder").triggered.connect(self.buddy.open_projects)
         if self.buddy.hidden:
             menu.addAction(bring_back_text(len(self.buddy.hidden))).triggered.connect(self.buddy.bring_back)
         if not menu.isEmpty():
@@ -1546,10 +1575,16 @@ class ClaudePanel(QWidget):
         lay.addWidget(head)
         self.head = head
         self.rows, self.done_buttons, self.tags, self.client_lines, self.warn_lines = [], [], [], [], []
+        self.tabs, self.chips, self.project_lines, self.project_rows = {}, {}, {}, []
         if self.collapsed:
             return w
         w.setFixedWidth(PANEL_W)
         text_w = PANEL_W - 120
+        projects = b.project_list(now)
+        lay.addWidget(self._tab_bar(len(cb.actionable(b.waiting)), len(projects)))
+        if self.tab == "projects":
+            self._build_projects(lay, projects, now)
+            return w
         lines = ([(b.here or "Here", cb.current_text(b.current))] if b.current else []) + list(b.remote_current)
         for who, text in lines:                      # the client you are on, here and on the other computer
             lab = _elided(_label("", name="detail", size=8), f"{who}: {text}", PANEL_W - 30)
@@ -1583,9 +1618,141 @@ class ClaudePanel(QWidget):
                 window = _desk_window_line(more, PANEL_W - 30)
                 window.clicked.connect(b.open_desk)
                 lay.addWidget(window)
-        self.projects_line = _projects_line(b, PANEL_W - 30)
-        lay.addWidget(self.projects_line)
         return w
+
+    # ------------------------------------------------------------------ #
+    # Tabs: Waiting (the list as always) and Projects (chips, then one line per chat)
+    # ------------------------------------------------------------------ #
+    def _tab_bar(self, waiting: int, projects: int) -> QWidget:
+        bar = QWidget()
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(4, 0, 4, 4)
+        bl.setSpacing(4)
+        for key, text, tip in (("waiting", f"Waiting {waiting}", "The chats waiting on you"),
+                               ("projects", f"Projects {projects}",
+                                f"Your chats of the last {cb.PROJECT_DAYS} days, by the folder they work in")):
+            on = self.tab == key
+            tab = _Clickable("tabon" if on else "tab", tip)
+            tl = QHBoxLayout(tab)
+            tl.setContentsMargins(6, 3, 6, 3)
+            tl.addWidget(_label(text, name="" if on else "more", bold=on, size=8.5), 0, Qt.AlignCenter)
+            tab.clicked.connect(lambda k=key: self.show_tab(k))
+            bl.addWidget(tab, 1)
+            self.tabs[key] = tab
+        return bar
+
+    def _chip(self, text: str, key, attention: int, colour: str, tip: str) -> QWidget:
+        chip = _Clickable("chipon" if key == self.project else "chip", tip)
+        cl = QHBoxLayout(chip)
+        cl.setContentsMargins(8, 1, 8, 1)
+        cl.setSpacing(4)
+        cl.addWidget(_label(text, name="" if attention or key is None else "more", size=8))
+        if attention:
+            cl.addWidget(_label(str(attention), colour=colour, bold=True, size=8))
+        chip.clicked.connect(lambda: self.pick_project(key))
+        self.chips[text] = chip
+        return chip
+
+    def _chip_rows(self, lay, projects: list, width: int, max_lines: int = 2):
+        """'All', then a chip per project (its name and, in its dot's colour, how many of its chats
+        are for you), the newest first, on max_lines lines at most: the others are under All."""
+        chips = [self._chip("All", None, 0, "", "All your projects, one line each")]
+        for p in projects:
+            n, colour = cb.project_attention(p)
+            chips.append(self._chip(p.name if len(p.name) <= 22 else p.name[:21] + "…", p.name.casefold(), n,
+                                    DOT_COLOURS.get(colour, ""), f"{cb.project_head(p)}\nClick to see its chats."))
+        lines, line, used, shown = [], [], 0, 0
+        for chip in chips:
+            cw = chip.sizeHint().width()
+            if line and used + cw > width:
+                lines.append(line)
+                line, used = [], 0
+                if len(lines) == max_lines:
+                    break
+            line.append(chip)
+            used += cw + 4
+            shown += 1
+        if line and len(lines) < max_lines:
+            lines.append(line)
+        for chip in chips[shown:]:
+            chip.deleteLater()
+        if shown < len(chips):                       # the rest: under All
+            more = self._chip(f"+{len(chips) - shown}", None, 0, "", "More projects: see them all under All")
+            last = lines[-1]
+            while last and sum(c.sizeHint().width() + 4 for c in last) + more.sizeHint().width() > width:
+                last.pop().deleteLater()
+            last.append(more)
+        placed = [c for line in lines for c in line]
+        self.chips = {k: v for k, v in self.chips.items() if any(v is c for c in placed)}
+        for line in lines:
+            row = QHBoxLayout()
+            row.setContentsMargins(4, 0, 4, 0)
+            row.setSpacing(4)
+            for chip in line:
+                row.addWidget(chip)
+            row.addStretch(1)
+            lay.addLayout(row)
+
+    def _build_projects(self, lay, projects: list, now: int):
+        keys = {p.name.casefold() for p in projects}
+        if self.project not in keys:
+            self.project = None                      # gone quiet for a week: back to all
+        self._chip_rows(lay, projects, PANEL_W - 20)
+        lay.addSpacing(2)
+        limit = self._max_rows() * 2                 # one-line rows: twice as many as the chat rows
+        if not projects:
+            lay.addWidget(_label(f"   No chat in the last {cb.PROJECT_DAYS} days.", name="more", size=8.5))
+        elif self.project is None:
+            for p in projects[:limit]:
+                self.project_lines[p.name] = self._project_line(p, now)
+                lay.addWidget(self.project_lines[p.name])
+            if len(projects) > limit:
+                lay.addWidget(_label(f"   + {len(projects) - limit} more", name="more", size=8))
+        else:
+            p = next(p for p in projects if p.name.casefold() == self.project)
+            for c in p.chats[:limit]:
+                self.project_rows.append(self._chat_line(c, now))
+                lay.addWidget(self.project_rows[-1])
+            if len(p.chats) > limit:
+                lay.addWidget(_label(f"   + {len(p.chats) - limit} older", name="more", size=8))
+
+    def _project_line(self, p, now: int) -> QWidget:
+        """All projects: 'Contoso  [1] [1]  ·  12 min  ›', a click shows its chats."""
+        line = _Clickable("row", f"{cb.project_head(p)}\nClick to see its chats.")
+        hl = QHBoxLayout(line)
+        hl.setContentsMargins(8, 4, 8, 4)
+        hl.setSpacing(6)
+        need = sum(1 for c in p.chats if c.kind in (cb.KIND_NEEDS_YOU, cb.KIND_DUE))
+        review = sum(1 for c in p.chats if c.kind == cb.KIND_REVIEW and not c.read)
+        busy = any(c.kind == cb.KIND_WORKING for c in p.chats)
+        lit = bool(need or review or busy)
+        pills = [_count_pill(n, DOT_COLOURS[kind]) for n, kind in ((need, cb.KIND_NEEDS_YOU), (review, cb.KIND_REVIEW)) if n]
+        hl.addWidget(_elided(_label("", name="" if lit else "more", bold=lit, size=9), p.name,
+                             PANEL_W - 110 - 34 * len(pills)), 1)
+        for pill in pills:
+            hl.addWidget(pill)
+        hl.addWidget(_label(_ago(now, p.activity_ms), name="age", size=8))
+        hl.addWidget(_label("›", name="chevron", size=9))
+        line.clicked.connect(lambda key=p.name.casefold(): self.pick_project(key))
+        return line
+
+    def _chat_line(self, c, now: int) -> QWidget:
+        """One project: '● Invoice export    12 min', one line; a chat with nothing for you in grey."""
+        words = "read" if c.kind == cb.KIND_REVIEW and c.read else PROJECT_WORDS.get(c.kind, "nothing for you")
+        title = c.title or "Untitled chat"
+        row = _Clickable("row", f"{title}\n{words[:1].upper() + words[1:]} · active {_ago(now, c.activity_ms)} ago"
+                                f"\nClick to open it.")
+        row.setProperty("desktop_id", c.desktop_id)
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(20 if c.side else 8, 3, 8, 3)
+        rl.setSpacing(7)
+        rl.addWidget(_dot(c.kind, c.doing, False, c.read) if c.kind else _label("○", colour=IDLE_COLOUR, size=8))
+        lit = c.kind is not None and not (c.kind == cb.KIND_REVIEW and c.read) and c.kind != cb.KIND_HANDED
+        rl.addWidget(_elided(_label("", colour="" if lit else "#9a9a9a", size=9),
+                             ("↳ " if c.side else "") + title, PANEL_W - 110), 1)
+        rl.addWidget(_label("working" if c.kind == cb.KIND_WORKING else _ago(now, c.activity_ms), name="age", size=8))
+        row.clicked.connect(lambda sid=c.desktop_id: self.buddy.open(sid))
+        return row
 
     def _add_rows(self, lay, rows, text_w: int, *, lit: bool = True):
         """One line per chat (a chat's ancestors as grey lines), a thin line between two chat
@@ -1984,104 +2151,7 @@ class DeskWindow(QWidget):
 
 PROJECT_WORDS = {cb.KIND_NEEDS_YOU: "needs you", cb.KIND_REVIEW: "to review", cb.KIND_FINISHED: "finished",
                  cb.KIND_WORKING: "working now", cb.KIND_HANDED: "work passed on", cb.KIND_DUE: "back from the Desk"}
-PROJECTS_OPEN = 4              # the newest projects shown unfolded (and every one with something for you)
-IDLE_COLOUR = "#5f5f5f"        # a chat with nothing for you in the Projects window
-
-
-class ProjectsWindow(DeskWindow):
-    """This computer's chats active in the last PROJECT_DAYS days, by project (cb.project_groups):
-    the git repository a chat runs in, else the folder it works in under the folder it was started
-    in. A click on a project folds or unfolds it, a click on a chat opens it. The projects with
-    something for you and the newest ones start unfolded; what you fold or unfold stays so while
-    Claude Buddy runs. Closing it only hides it."""
-
-    def __init__(self, buddy):
-        super().__init__(buddy)
-        self.setWindowTitle("Claude Buddy · Projects")
-        self.rows: dict = {}                     # {project: [its chat rows]}, for tests
-        self.heads: dict = {}                    # {project: its header}, for tests
-        self.folded: set = set()                 # casefolded names the user folded
-        self.unfolded: set = set()               # ... and unfolded
-
-    def is_open(self, p, i: int) -> bool:
-        key = p.name.casefold()
-        if key in self.folded or key in self.unfolded:
-            return key in self.unfolded
-        return i < PROJECTS_OPEN or any(c.kind in (cb.KIND_NEEDS_YOU, cb.KIND_REVIEW, cb.KIND_DUE, cb.KIND_WORKING)
-                                        and not c.read for c in p.chats)
-
-    def toggle(self, name: str, opened: bool):
-        key = name.casefold()
-        (self.folded if opened else self.unfolded).add(key)
-        (self.unfolded if opened else self.folded).discard(key)
-        QTimer.singleShot(0, lambda: self.refresh(force=True))   # after the click: it rebuilds the header clicked
-
-    def refresh(self, _count=None, *, force: bool = False):
-        if not force and not self.isVisible():
-            return                                   # rebuilt when shown again
-        try:
-            b, now = self.buddy, now_ms()
-            projects = b.project_list(now)
-            sig = repr(([(p.name, p.chats) for p in projects], sorted(self.folded), sorted(self.unfolded),
-                        time.strftime("%Y%m%d%H%M")))
-            if sig == self._sig and not force:
-                return                               # nothing new: keep the scroll position and the hover
-            self._sig = sig
-            body = QWidget()
-            body.setObjectName("deskbody")
-            lay = QVBoxLayout(body)
-            lay.setContentsMargins(2, 2, 6, 2)
-            lay.setSpacing(4)
-            self.rows, self.heads = {}, {}
-            n = sum(len(p.chats) for p in projects)
-            hint = _label(f"{n} chat{'s' if n != 1 else ''} on this computer in the last {cb.PROJECT_DAYS} days, "
-                          "by the folder they work in. Click a project to fold or unfold it, a chat to open it.",
-                          name="more", size=8)
-            hint.setWordWrap(True)
-            lay.addWidget(hint)
-            if not projects:
-                lay.addWidget(_label("No chat in the last days.", name="detail", size=8.5))
-            for i, p in enumerate(projects):
-                self._project(lay, p, self.is_open(p, i), now)
-            lay.addSpacing(8)
-            how = _label("A chat's project: the git repository it runs in, else the folder its tool calls go "
-                         "into under the folder it was started in, else the chat it came from.", name="more", size=7.5)
-            how.setWordWrap(True)
-            lay.addWidget(how)
-            lay.addStretch(1)
-            bar = self.scroll.verticalScrollBar()
-            at = bar.value()
-            self.scroll.setWidget(body)              # the previous body is deleted
-            bar.setValue(at)
-        except Exception as e:
-            self.buddy.log_error(e)
-
-    def _project(self, lay, p, opened: bool, now: int):
-        lay.addSpacing(4)
-        head = _Clickable("later", f"{p.name}\nClick to {'fold' if opened else 'show'} its chats.")
-        hl = QHBoxLayout(head)
-        hl.setContentsMargins(4, 3, 8, 3)
-        hl.setSpacing(6)
-        hl.addWidget(_label("▾" if opened else "▸", name="chevron", size=9))
-        if any(c.kind in (cb.KIND_NEEDS_YOU, cb.KIND_DUE) for c in p.chats):
-            hl.addWidget(_label("●", colour=DOT_COLOURS[cb.KIND_NEEDS_YOU], size=6))
-        hl.addWidget(_elided(_label("", name="section", bold=True, size=10), cb.project_head(p),
-                             max(200, self.width() - 150)), 1)
-        hl.addWidget(_label(cb.age_text(now - p.activity_ms) if now - p.activity_ms >= cb.MIN else "now",
-                            name="more", size=8))
-        head.clicked.connect(lambda name=p.name, o=opened: self.toggle(name, o))
-        lay.addWidget(head)
-        self.heads[p.name] = head
-        self.rows[p.name] = []
-        if not opened:
-            return
-        for c in p.chats:
-            words = "read" if c.kind == cb.KIND_REVIEW and c.read else PROJECT_WORDS.get(c.kind, "")
-            when = "" if c.kind == cb.KIND_WORKING else f"{cb.age_text(now - c.activity_ms)} ago"
-            mark = _dot(c.kind, c.doing, False, c.read) if c.kind else _label("○", colour=IDLE_COLOUR, size=9)
-            title = ("↳ " if c.side else "") + (c.title or "Untitled chat")
-            self.rows[p.name].append(self._row(lay, c.desktop_id, title, " · ".join(x for x in (words, when) if x),
-                                               mark=mark, side=[]))
+IDLE_COLOUR = "#5f5f5f"        # a chat with nothing for you in the Projects tab
 
 
 DOCK_CSS = """
@@ -2339,7 +2409,7 @@ class DockBar(QWidget):
         else:
             menu.addAction(self.buddy.desk_line().replace("Desk", "Open the Desk", 1)).triggered.connect(
                 self.buddy.open_desk)
-            menu.addAction("Open Projects: your chats by folder").triggered.connect(self.buddy.open_projects)
+            menu.addAction("Projects: your chats by folder").triggered.connect(self.buddy.open_projects)
         if self.buddy.hidden:
             menu.addAction(bring_back_text(len(self.buddy.hidden))).triggered.connect(self.buddy.bring_back)
         if not menu.isEmpty():

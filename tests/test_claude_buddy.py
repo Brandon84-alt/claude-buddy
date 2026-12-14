@@ -1721,19 +1721,23 @@ class ControllerTest(TempEnv, unittest.TestCase):
                                   f"reading Claude's chats ({cb.VERSION}): works again"])
         buddy.stop()
 
-    def test_projects_window(self):
+    def test_projects_tab(self):
         proj = os.path.join(self.tmp, "claude-cfg", "projects", "C--Dev-x")
         os.makedirs(proj)
         with open(os.path.join(proj, self.session["cliSessionId"] + ".jsonl"), "w", encoding="utf-8") as f:
             f.write(json.dumps({"type": "assistant", "message": {"content": [
                 {"type": "tool_use", "name": "Edit", "id": "t1",
                  "input": {"file_path": "C:\\Dev\\x\\Contoso\\notes.md"}}]}}) + "\n")
+        quiet = _session(sessionId="local_quiet01", cwd="C:\\Dev\\Fabrikam", postTurnSummary=None,
+                         lastActivityAt=self.now - 26 * 60 * MIN, latestUserFrameAt=self.now - 27 * 60 * MIN)
+        with open(os.path.join(self.sessions_dir, "u1", "o1", "local_quiet01.json"), "w", encoding="utf-8") as f:
+            json.dump(quiet, f)
         script = (
             "import json, sys\n"
             f"sys.path.insert(0, {_SRC!r})\n"
             "from PyQt5.QtCore import QObject, Qt, pyqtSignal\n"
             "from PyQt5.QtTest import QTest\n"
-            "from PyQt5.QtWidgets import QApplication, QMenu\n"
+            "from PyQt5.QtWidgets import QApplication, QLabel, QMenu\n"
             "app = QApplication([])\n"
             "import claude_buddy as cb, claude_buddy_qt as cbq\n"
             "cb.claude_in_front = lambda exe=None: False\n"
@@ -1748,16 +1752,26 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "b.has_lock()\n"
             "p = cbq.ClaudePanel(b)\n"
             "b.tick()\n"
-            "QTest.mouseClick(p.projects_line, Qt.LeftButton)\n"
-            "w = b.projects_window\n"
-            "out = {'shown': w.isVisible(), 'title': w.windowTitle(), 'rows': {k: len(v) for k, v in w.rows.items()}}\n"
-            "QTest.mouseClick(w.rows['Contoso'][0], Qt.LeftButton)\n"
+            "texts = lambda w: [l.text() for l in w.findChildren(QLabel)]\n"
+            "out = {'tabs': {k: texts(t) for k, t in p.tabs.items()}, 'rows': len(p.rows)}\n"
+            "QTest.mouseClick(p.tabs['projects'], Qt.LeftButton)\n"
+            "out['all'] = {'tab': p.tab, 'chips': list(p.chips), 'lines': {k: texts(v) for k, v in p.project_lines.items()},\n"
+            "              'rows': len(p.rows)}\n"
+            "QTest.mouseClick(p.chips['Contoso'], Qt.LeftButton)\n"
+            "out['contoso'] = [texts(r) for r in p.project_rows]\n"
+            "QTest.mouseClick(p.project_rows[0], Qt.LeftButton)\n"
             "out['opened'] = opened\n"
-            "QTest.mouseClick(w.heads['Contoso'], Qt.LeftButton)\n"
-            "app.processEvents()\n"
-            "out['folded'] = {k: len(v) for k, v in w.rows.items()}\n"
             "b.tick()\n"
-            "out['stays_folded'] = {k: len(v) for k, v in w.rows.items()}\n"
+            "out['after_poll'] = [p.tab, p.project, len(p.project_rows)]\n"
+            "QTest.mouseClick(p.chips['All'], Qt.LeftButton)\n"
+            "out['back_to_all'] = sorted(p.project_lines)\n"
+            "QTest.mouseClick(p.tabs['waiting'], Qt.LeftButton)\n"
+            "out['waiting_again'] = [p.tab, len(p.rows), list(p.chips)]\n"
+            "b.waiting = []\n"
+            "b.changed.emit(0)\n"
+            "out['empty_hides'] = p.isVisible()\n"
+            "b.open_projects()\n"
+            "out['menu_opens'] = [p.isVisible(), p.tab]\n"
             "m = QMenu(); b.fill_menu(m)\n"
             "out['menu'] = [a.text() for a in m.actions() if 'Projects' in a.text()]\n"
             "b.stop()\n"
@@ -1766,9 +1780,14 @@ class ControllerTest(TempEnv, unittest.TestCase):
         p = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
         out = json.loads(p.stdout.strip().splitlines()[-1])
-        self.assertEqual(out, {"shown": True, "title": "Claude Buddy · Projects", "rows": {"Contoso": 1},
-                               "opened": [cb.deep_link(self.sid)], "folded": {"Contoso": 0},
-                               "stays_folded": {"Contoso": 0}, "menu": ["Open Projects: your chats by folder"]})
+        self.assertEqual(out, {
+            "tabs": {"waiting": ["Waiting 1"], "projects": ["Projects 2"]}, "rows": 1,
+            "all": {"tab": "projects", "chips": ["All", "Contoso", "Fabrikam"], "rows": 0,
+                    "lines": {"Contoso": ["Contoso", "1", "10 min", "›"], "Fabrikam": ["Fabrikam", "1 d", "›"]}},
+            "contoso": [["●", "Fix the thing", "10 min"]], "opened": [cb.deep_link(self.sid)],
+            "after_poll": ["projects", "contoso", 1], "back_to_all": ["Contoso", "Fabrikam"],
+            "waiting_again": ["waiting", 1, []], "empty_hides": False, "menu_opens": [True, "projects"],
+            "menu": ["Projects: your chats by folder"]})
 
     def test_panel_shows_why_chats_may_be_missing(self):
         with open(self.session_path, "w", encoding="utf-8") as f:

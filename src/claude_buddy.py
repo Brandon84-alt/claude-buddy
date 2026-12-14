@@ -2697,6 +2697,14 @@ def project_groups(sessions, folder_of, listed: dict, now_ms: int, *, days: floa
     return sorted(out, key=lambda p: -p.activity_ms)
 
 
+def project_attention(p: Project) -> tuple:
+    """(how many of its chats are for you: need you, back from the Desk, or to review and not
+    opened yet; the kind its chip's count is coloured in: KIND_NEEDS_YOU when one needs you)."""
+    need = sum(1 for c in p.chats if c.kind in (KIND_NEEDS_YOU, KIND_DUE))
+    review = sum(1 for c in p.chats if c.kind == KIND_REVIEW and not c.read)
+    return need + review, (KIND_NEEDS_YOU if need else KIND_REVIEW)
+
+
 def project_head(p: Project) -> str:
     """'Contoso · 3 chats · 1 needs you · 1 to review'."""
     n = len(p.chats)

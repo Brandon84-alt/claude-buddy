@@ -71,16 +71,18 @@ It comes and goes with the Claude app: nothing on screen while Claude is closed.
   - **Done this week.** The chats you marked ✓, with an Undo each.
   Your other computers follow (pins, notes and dates included; with `sync_titles: false`
   the titles and notes stay on the computer that wrote them).
-- **Projects.** "▦ Projects" at the bottom of the list, or "Open Projects" in the tray icon
-  menu (the menu bar icon on the Mac) and in the list's right-click menu, opens a window with
-  every chat of this computer from the last 7 days, grouped by project, the project with the
-  newest chat first: "Contoso · 3 chats · 1 needs you". A chat's project is the git
-  repository it runs in (a worktree counts as its repository); else the folder it works in,
-  right under the folder it was started in (a chat started in `Clients` that edits files in
-  `Clients/Contoso/` is in "Contoso"); else the project of the chat it came from; else the
-  folder it was started in. Each chat has its dot (needs you, to review, working, finished)
-  and how long ago it was active; a click opens it. The projects with something for you and
-  the 4 newest start unfolded; click a project to fold or unfold it.
+- **Projects.** Under the list's header, two tabs: **Waiting** (the list as above) and
+  **Projects**: every chat of this computer from the last 7 days, by project. A row of chips
+  on top: "All", then one per project, the newest first, with how many of its chats are for
+  you in its dot's colour ("Contoso 2"). "All" shows one line per project, with its counts
+  (orange: needs you, blue: to review) and when it was last active; click one, or its chip,
+  to see its chats, one line each: its dot, its title, how long ago. Chats with nothing for
+  you are grey. Click a chat to open it. "Projects" in the tray icon menu (the menu bar icon
+  on the Mac) opens the list on that tab, even with nothing waiting. A chat's project is the
+  git repository it runs in (a worktree counts as its repository); else the folder it works
+  in, right under the folder it was started in (a chat started in `Clients` that edits files
+  in `Clients/Contoso/` is in "Contoso"); else the project of the chat it came from; else the
+  folder it was started in.
 - **Focus limit.** More than 6 chat trees in the list (`focus_limit`) and a line under them
   offers to pin the quietest one: "7 on the go, more than 6 · pin “...”?".
 - **One row per thing to do.** A chat that only passed its work to a chat in the list has
@@ -466,7 +468,7 @@ python "$env:LOCALAPPDATA\TimeTracker\claude_buddy\claude_buddy_tray.py" --check
   marked done (ids and times), a lock file, and a log of versions taken, of polls that
   failed (where in the code, never a title or a message) and of when it could not read
   Claude's chats (which sign, never a title).
-- For the Projects window, it reads the end of each recent chat's transcript (512 KB, then
+- For the Projects tab, it reads the end of each recent chat's transcript (512 KB, then
   what is added) for the paths its tool calls name, and keeps only the names of the folders
   right under the folder the chat was started in, in memory. Chats in a git repository are
   not read: the repository is their project.
