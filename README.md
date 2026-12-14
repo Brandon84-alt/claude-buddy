@@ -99,13 +99,23 @@ It comes and goes with the Claude app: nothing on screen while Claude is closed.
   from the corner of your eye: amber when a chat needs you, blue when one is to review, none
   when nothing does. Amber and blue stay easy to tell apart with red-green colour blindness,
   and every state also has its own shape or words (a glowing dot, a ring, 📌, ⚠).
+- **It catches your eye.** When a chat starts waiting for you, the list's top edge and border
+  pulse 3 times (about 3 seconds). While a chat needs you, the edge then breathes slowly.
+  Not while reminders are paused.
+- **Colours.** Right-click the list, then Colours: Claude dark (the default), Claude orange
+  (needs you in Claude's own orange; harder to tell apart with red-green colour blindness),
+  Light, or Midnight (near black, more contrast). Each computer keeps its own choice.
 - **Click a chat** to open it in Claude.
 - **Click the ✓** when you are finished with a chat and don't want to answer it. It leaves
   the list, the count and the pop-ups. It comes back only if Claude writes something new in
   that chat. To undo, right-click the list, or open the tray icon menu, then pick
   "Bring back N chats marked done".
 - **Click the header** to fold the list into one line. **Drag the header** to move the list
-  to any screen. It stays where you drop it, also after a restart.
+  to any screen. It stays where you drop it, also after a restart. **Push it against the
+  left or right side of the screen** and it tucks away there: only a small tab stays on the
+  edge, with a dot and the count in the colour of what waits ("● 2" in amber). Rest the
+  pointer on the tab and the list comes out; move away and it tucks back. Drag it well away
+  from the side and it floats again.
 - **Hide the list** (right-click the list, or the tray icon menu): the list, or the docked
   strips, leave the screen until you pick "Show the list again" in the tray icon menu (the
   menu bar icon on the Mac), also after a restart. The icon, its count and the pop-ups carry
@@ -117,14 +127,16 @@ It comes and goes with the Claude app: nothing on screen while Claude is closed.
   stopped the last update check. Also at the bottom of the Desk.
 - **List style** (right-click, or the tray icon menu):
   - **Floating list**: the movable list above.
-  - **Hidden on the edge**: the list tucks away and leaves a thin line on the edge of the
+  - **Hidden on the edge**: the list tucks away and leaves a small tab on the edge of the
     screen it sits on (right or left), level with its top, so it never gets in the way. The
-    line is orange when a chat needs you, blue for a review, grey otherwise. Rest the pointer
-    on it for a moment and the list fades in, against that edge; move away and it tucks
-    away again a second later (not while one of its menus is open). Clicks go through the
-    line to the window under it, and a pointer passing over it with a button down (dragging
+    tab shows a dot and the header's count, amber when a chat needs you, blue for a review,
+    a grey dot otherwise, and it pulses with the list. Pushing the list against the side of
+    the screen picks this style too. Rest the pointer on it for a moment and the list fades
+    in, against that edge; move away and it tucks away again a second later (not while one
+    of its menus is open). Clicks go through the tab to the window under it, and a pointer passing over it with a button down (dragging
     a scrollbar) does not bring the list out. Pop-ups and the tray icon carry on as usual.
-    Drag the list's header to move it to the other side or to another height. (Before
+    Drag the list's header to move it to the other side or to another height; drag it well
+    away from the side and it floats again. (Before
     1.18.0 this was the see-through "Ghost list", now replaced.)
   - **Docked strip** (Windows): a strip on the edge of the screen that maximized windows stop
     at, like the taskbar. On the right for a landscape screen, on top for a portrait one;

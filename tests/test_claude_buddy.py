@@ -524,17 +524,17 @@ class MiscTest(unittest.TestCase):
         self.assertEqual(cb.panel_position(300, 200, second, far, margin=12, top=48), (1500, 50))  # kept on it
         with tempfile.TemporaryDirectory() as tmp:
             p = os.path.join(tmp, "panel.json")
-            self.assertEqual(cb.load_panel_state(p), {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False, "desk_open": False})
+            self.assertEqual(cb.load_panel_state(p), {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": None})
             self.assertTrue(cb.save_panel_state({"anchor": left, "locked": True, "mode": "edge",
-                                                 "dock": {"D1": "top", "D2": "nowhere"}}, p))
+                                                 "dock": {"D1": "top", "D2": "nowhere"}, "theme": "light"}, p))
             self.assertEqual(cb.load_panel_state(p), {"anchor": left, "locked": True, "mode": "edge",
-                                                      "dock": {"D1": "top"}, "color": None, "hidden": False, "desk_open": False})
+                                                      "dock": {"D1": "top"}, "color": None, "hidden": False, "desk_open": False, "theme": "light"})
             with open(p, "w", encoding="utf-8") as f:
                 f.write('{"mode": "ghost"}')                         # saved by 1.17.0: the see-through list
             self.assertEqual(cb.load_panel_state(p)["mode"], "edge")
             with open(p, "w", encoding="utf-8") as f:
-                f.write('{"anchor": {"x": "1", "y": 2, "side": "up"}, "locked": 1, "mode": "sideways", "dock": 3, "hidden": 1}')
-            self.assertEqual(cb.load_panel_state(p), {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False, "desk_open": False})
+                f.write('{"anchor": {"x": "1", "y": 2, "side": "up"}, "locked": 1, "mode": "sideways", "dock": 3, "hidden": 1, "theme": "<b>"}')
+            self.assertEqual(cb.load_panel_state(p), {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": None})
             self.assertTrue(cb.save_panel_state({"hidden": True}, p))
             self.assertTrue(cb.load_panel_state(p)["hidden"])
 
@@ -1793,6 +1793,61 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "waiting_again": ["waiting", 1, []], "empty_hides": False, "menu_opens": [True, "projects"],
             "menu": ["Projects: your chats by folder"]})
 
+    def test_snap_to_the_side_pulse_and_themes(self):
+        area = (0, 0, 1000, 800)
+        self.assertEqual([cb.snap_side(x, 300, area, near=2) for x in (-20, 1, 100, 699, 702)],
+                         ["left", "left", None, "right", "right"])
+        script = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {_SRC!r})\n"
+            "from PyQt5.QtCore import QObject, pyqtSignal\n"
+            "from PyQt5.QtTest import QTest\n"
+            "from PyQt5.QtWidgets import QApplication, QMenu\n"
+            "app = QApplication([])\n"
+            "import claude_buddy as cb, claude_buddy_qt as cbq\n"
+            "cb.claude_in_front = lambda exe=None: False\n"
+            "cb.claude_app_open = lambda **k: True\n"
+            "class Tray(QObject):\n"
+            "    messageClicked = pyqtSignal()\n"
+            "    def showMessage(self, *a): pass\n"
+            "    def icon(self): return None\n"
+            "b = cbq.ClaudeBuddy(Tray(), integrated=False)\n"
+            "b.has_lock()\n"
+            "p = cbq.ClaudePanel(b)\n"
+            "b.tick()\n"
+            "out = {'pulse': [p._alert_timer.isActive(), p._pulse_at is not None, p._breathe]}\n"
+            "QTest.qWait(400)\n"
+            "out['glow'] = p._glow > 0.5\n"
+            "s = app.primaryScreen().availableGeometry()\n"
+            "p.drag_start(); p.move(s.right() - p.width() + cbq.SHADOW + 10, 200); p.drag_end(True)\n"
+            "out['snapped'] = [p.mode, p.anchor['side'], p.tucked, cb.load_panel_state()['mode']]\n"
+            "p.drag_start(); p.move(s.left() + (s.width() - p.width()) // 2, 200); p.drag_end(True)\n"
+            "out['floats'] = [p.mode, cb.load_panel_state()['mode']]\n"
+            "m = QMenu(); cbq.add_style_menu(m, p)\n"
+            "out['colours'] = [a.text().split(' (')[0] for a in m.actions()[0].menu().actions()]\n"
+            "p.set_theme('light')\n"
+            "out['light'] = [cbq.THEME, cbq.DOT_COLOURS[cb.KIND_NEEDS_YOU], '#1f1e1d' in p.styleSheet(),\n"
+            "                cb.load_panel_state()['theme']]\n"
+            "p.set_theme('nope')\n"
+            "out['unknown'] = [cbq.THEME, cbq.DOT_COLOURS[cb.KIND_NEEDS_YOU]]\n"
+            "b.pause(60)\n"
+            "p._seen_urgent, p._pulse_at = set(), None\n"
+            "p.refresh()\n"
+            "out['paused'] = [p._pulse_at is None, p._breathe]\n"
+            "b.stop()\n"
+            "print(json.dumps(out))\n")
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        p = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(out, {
+            "pulse": [True, True, True], "glow": True,                 # a chat needs you: pulses, then breathes
+            "snapped": ["edge", "right", False, "edge"],               # pushed against the side: tucks there
+            "floats": ["floating", "floating"],                        # dragged well away: floats again
+            "colours": ["Claude dark", "Claude orange", "Light", "Midnight"],
+            "light": ["light", "#b7791f", True, "light"], "unknown": ["claude", "#e9b44c"],
+            "paused": [True, False]})                                  # reminders paused: no pulse
+
     def test_panel_shows_why_chats_may_be_missing(self):
         with open(self.session_path, "w", encoding="utf-8") as f:
             f.write("{not json")
@@ -2090,12 +2145,12 @@ class ControllerTest(TempEnv, unittest.TestCase):
         x, y, folded = out["dragged"]
         self.assertEqual((out["moved_by"], folded), ([-300, 200], False))   # a drag moves, does not fold
         anchor = {"x": x, "y": y, "side": "left"}                          # dropped in the left half
-        self.assertEqual(out["saved"], {"anchor": anchor, "locked": False, "mode": "floating", "dock": {}, "color": None, "hidden": False, "desk_open": False})
+        self.assertEqual(out["saved"], {"anchor": anchor, "locked": False, "mode": "floating", "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": "claude"})
         self.assertEqual(out["folded_at"], [x, y])                         # folds against its left edge
         self.assertEqual(out["restart_anchor"], anchor)                    # still there after a restart
         self.assertEqual(out["locked_drag"], [x, y, False])                # locked: no move, no fold
         self.assertEqual(out["reset_box"], out["open_box"])                # back to the top-right corner
-        self.assertEqual(out["saved_after_reset"], {"anchor": None, "locked": True, "mode": "floating", "dock": {}, "color": None, "hidden": False, "desk_open": False})
+        self.assertEqual(out["saved_after_reset"], {"anchor": None, "locked": True, "mode": "floating", "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": "claude"})
         self.assertEqual(out["pressed"], [True, True, True])               # not rebuilt under the mouse
         self.assertEqual(out["release_lost"], [False, False])              # a lost release no longer freezes it
         self.assertEqual(len(out["logged"]), 1)                            # the same error once an hour
@@ -2185,7 +2240,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "busy_ring = next(l for l in rows['local_busy'].findChildren(QLabel) if l.text() == '○')\n"
             "m = QMenu(); b.fill_menu(m)\n"
             "out = {'kinds': sorted(w.kind for w in b.waiting), 'marks': {k: mark(r) for k, r in rows.items()},\n"
-            "       'buttons': len(p.done_buttons), 'fading': busy_ring.pulse.state() == 2,\n"
+            "       'buttons': len(p.done_buttons), 'fading': busy_ring.pulse.running(),\n"
             "       'head': p.head_text, 'menu': [a.text() for a in m.actions()]}\n"
             "QTest.mouseClick(rows['local_busy'], Qt.LeftButton)\n"
             "app.processEvents()\n"
@@ -2379,7 +2434,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "dot = next(l for l in p.rows[0].findChildren(QLabel) if l.text() == '●')\n"
             "m = QMenu(); b.fill_menu(m)\n"
             "out = {'lines': [l.text() for l in p.client_lines], 'client_tags': labels(p.rows[0], 'client'),\n"
-            "       'lit': dot.graphicsEffect() is not None and dot.pulse.state() == 2, 'panel_ref': b.panel is p,\n"
+            "       'lit': dot.graphicsEffect() is not None and dot.pulse.running(), 'panel_ref': b.panel is p,\n"
             "       'menu_styles': [x.text().split(' (')[0] for a in m.actions() if a.menu() and a.text() == 'List style'\n"
             "                       for x in a.menu().actions()]}\n"
             "where = [QPoint(5, 5)]\n"                     # the pointer: far from the list
@@ -2389,7 +2444,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "QTest.qWait(cbq.EDGE_HIDE_MS + 800)\n"
             "line, s = p.line, app.primaryScreen().availableGeometry()\n"
             "g = line.frameGeometry()\n"
-            "out['tucked'] = [p.tucked, p.isVisible(), line.isVisible(), g.right() == s.right(), g.width(),\n"
+            "out['tucked'] = [p.tucked, p.isVisible(), line.isVisible(), g.right() == s.right(), [g.width() == line.tab_width(), line.text],\n"
             "                 g.top() == p.y() + cbq.SHADOW, line.colour == cbq.DOT_COLOURS[cb.KIND_NEEDS_YOU]]\n"
             "b.tick()\n"                                   # a poll while put away: still put away
             "out['tucked_after_poll'] = [p.isVisible(), line.isVisible()]\n"
@@ -2415,7 +2470,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertEqual((out["client_tags"], out["lit"], out["panel_ref"]), (["Contoso"], True, True))
         self.assertEqual(out["menu_styles"][:2], ["Floating list", "Hidden on the edge"])   # no see-through list
         self.assertEqual(out["picked"], ["edge", True, False, "edge", True])   # picked: out until the pointer leaves
-        self.assertEqual(out["tucked"], [True, False, True, True, cbq.EDGE_LINE_W, True, True])   # orange: needs you
+        self.assertEqual(out["tucked"], [True, False, True, True, [True, "1"], True, True])   # orange: needs you
         self.assertEqual(out["tucked_after_poll"], [False, True])
         self.assertEqual(out["revealed"], [False, True, False, 1.0])          # rested on the line: it came out
         self.assertEqual(out["stays_under_the_pointer"], [False, True])

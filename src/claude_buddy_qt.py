@@ -25,6 +25,8 @@ Rules and file reading: claude_buddy.py.
 from __future__ import annotations
 
 import html
+import math
+from string import Template
 import json
 import os
 import time
@@ -32,7 +34,7 @@ from dataclasses import replace
 
 from PyQt5.QtCore import (QCoreApplication, QDate, QEasingCurve, QLockFile, QObject, QPoint, QPropertyAnimation,
                           QRectF, Qt, QTimer, pyqtSignal)
-from PyQt5.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PyQt5.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap, QRegion
 from PyQt5.QtWidgets import (QApplication, QColorDialog, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFrame,
                              QGraphicsDropShadowEffect, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLayout,
                              QLineEdit, QMenu, QScrollArea, QVBoxLayout, QWidget)
@@ -67,9 +69,15 @@ HEAD_KINDS = (cb.KIND_NEEDS_YOU, cb.KIND_REVIEW, cb.KIND_DUE)   # the header's d
 RINGS = (cb.KIND_HANDED, cb.KIND_WORKING)     # a ring, not a dot: nothing for you in that chat now
 GLOW_COLOUR = "#eaa53a"        # the "lit" dot of a chat that needs an answer
 GLOW_PERIOD_MS = 1800          # one slow breath of that glow
+BREATH_TICK_MS = 66            # every breathing mark moves on this often (15 a second): one timer for all
 CLIENT_COLOUR = "#d6d3ca"      # Time Tracker's client tag on a chat
 WARN_COLOUR = "#fca5a5"        # "can't read Claude's chats" (cb.read_problem)
-EDGE_LINE_W, EDGE_LINE_H = 7, 56   # edge mode: the line the tucked list leaves on the screen's edge
+EDGE_LINE_W, EDGE_LINE_H = 40, 30  # edge mode: the tab the tucked list leaves on the screen's edge (its least width)
+SNAP_PX = 2                    # a list dropped this close to the screen's side (or past it) tucks away there
+UNSNAP_PX = 100                # ... and one dropped this far from it floats again
+PULSES, PULSE_S = 3, 1.0       # a chat starts waiting for you: the list's edge and border pulse 3 times
+BREATH_S, BREATH_MAX = 3.0, 0.45   # then, while one needs you, the edge breathes slowly
+ALERT_TICK_MS = 66
 EDGE_SHOW_MS = 300             # the pointer resting on that line this long (no button down): the list comes out
 EDGE_HIDE_MS = 1000            # ... and away from the list this long: it tucks away again
 EDGE_POLL_MS = 120             # how often edge mode looks where the pointer is
@@ -77,21 +85,21 @@ EDGE_FADE_MS = 140
 EDGE_IDLE = "#a29f96"          # the line's colour when nothing is for you (else the most urgent dot's)
 INDENT = 14                   # per level of a chat tree
 DESK_ROWS = 6                  # the Desk unfolded under the list: this many rows at most
-PANEL_CSS = """
+PANEL_CSS_T = Template("""
 QFrame#panel { background: transparent; border: none; }
-QLabel { color: #faf9f5; background: transparent; }
-QLabel#detail, QLabel#age, QLabel#more, QLabel#chevron, QLabel#tick { color: #b8b5ab; }
-QLabel#stale { color: #a29f96; }
+QLabel { color: $text; background: transparent; }
+QLabel#detail, QLabel#age, QLabel#more, QLabel#chevron, QLabel#tick { color: $text2; }
+QLabel#stale { color: $text3; }
 QFrame#row, QFrame#head, QFrame#done, QFrame#later { border-radius: 6px; background: transparent; }
-QFrame#row:hover, QFrame#head:hover, QFrame#later:hover { background: #42413d; }
-QFrame#done:hover { background: #4f4e49; }
+QFrame#row:hover, QFrame#head:hover, QFrame#later:hover { background: $hover; }
+QFrame#done:hover { background: $done_hover; }
 QFrame#tab { border-radius: 6px; background: transparent; }
-QFrame#tab:hover { background: #42413d; }
-QFrame#tabon { border-radius: 6px; background: #4a4945; }
-QFrame#chip { border-radius: 9px; background: #403f3c; border: 1px solid #403f3c; }
-QFrame#chip:hover { background: #4a4945; }
-QFrame#chipon { border-radius: 9px; background: #57554f; border: 1px solid #6e6c66; }
-"""
+QFrame#tab:hover { background: $hover; }
+QFrame#tabon { border-radius: 6px; background: $tab_on; }
+QFrame#chip { border-radius: 9px; background: $chip; border: 1px solid $chip; }
+QFrame#chip:hover { background: $chip_hover; }
+QFrame#chipon { border-radius: 9px; background: $chip_on; border: 1px solid $chip_on_border; }
+""")
 
 
 def now_ms() -> int:
@@ -737,7 +745,8 @@ def _hairline() -> QFrame:
 def _tag(computer: str, color: str) -> QLabel:
     """The name of the computer a chat runs on, in that computer's colour (never colour alone)."""
     lab = _label(computer, name="tag", size=7.5, bold=True)
-    lab.setStyleSheet(f"color: {color}; border: 1px solid {color}; border-radius: 4px; padding: 0px 4px;")
+    ink = _ink(color)
+    lab.setStyleSheet(f"color: {ink}; border: 1px solid {ink}; border-radius: 4px; padding: 0px 4px;")
     return lab
 
 
@@ -926,8 +935,54 @@ def _indented(row: QWidget, indent: int) -> QWidget:
 
 def _client_tag(client: str) -> QLabel:
     lab = _label(client, name="client", size=7.5)
-    lab.setStyleSheet(f"color: {CLIENT_COLOUR}; border: 1px solid #5f5d57; border-radius: 4px; padding: 0px 4px;")
+    lab.setStyleSheet(f"color: {CLIENT_COLOUR}; border: 1px solid {T['client_border']}; border-radius: 4px; padding: 0px 4px;")
     return lab
+
+
+class _Breath(QObject):
+    """One timer moves every slowly breathing mark (the glow of a dot that needs you, the
+    fading ring of a working chat) BREATH_TICK_MS apart, all in step: far cheaper than an
+    animation per dot at 60 frames a second. A mark whose widget is gone drops out."""
+
+    def __init__(self):
+        super().__init__()
+        self.marks: list = []                    # (effect, its setter, value at rest, value at the peak)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+
+    def add(self, effect, setter, rest: float, peak: float):
+        self.marks.append((effect, setter, rest, peak))
+        setter(effect, rest)
+        if not self.timer.isActive():
+            self.timer.start(BREATH_TICK_MS)
+        return self
+
+    def running(self) -> bool:
+        return self.timer.isActive()
+
+    def _tick(self):
+        k = 0.5 - 0.5 * math.cos(2 * math.pi * (time.monotonic() * 1000 % GLOW_PERIOD_MS) / GLOW_PERIOD_MS)
+        alive = []
+        for mark in self.marks:
+            effect, setter, rest, peak = mark
+            try:
+                setter(effect, rest + (peak - rest) * k)
+                alive.append(mark)
+            except RuntimeError:                 # its dot was deleted with its row
+                pass
+        self.marks = alive
+        if not alive:
+            self.timer.stop()
+
+
+BREATH = None                   # the one _Breath, made with the first dot (a QApplication is needed)
+
+
+def _breath() -> "_Breath":
+    global BREATH
+    if BREATH is None:
+        BREATH = _Breath()
+    return BREATH
 
 
 def _dot(kind: str, activity: str | None = None, lit: bool = True, read: bool = False) -> QLabel:
@@ -945,30 +1000,14 @@ def _dot(kind: str, activity: str | None = None, lit: bool = True, read: bool = 
     if kind == cb.KIND_WORKING:
         fade = QGraphicsOpacityEffect(lab)
         lab.setGraphicsEffect(fade)
-        pulse = QPropertyAnimation(fade, b"opacity", lab)
-        pulse.setStartValue(1.0)
-        pulse.setKeyValueAt(0.5, 0.3)
-        pulse.setEndValue(1.0)
-        pulse.setDuration(GLOW_PERIOD_MS)
-        pulse.setEasingCurve(QEasingCurve.InOutSine)
-        pulse.setLoopCount(-1)
-        pulse.start()
-        lab.pulse = pulse
+        lab.pulse = _breath().add(fade, QGraphicsOpacityEffect.setOpacity, 1.0, 0.3)
     if kind == cb.KIND_NEEDS_YOU and lit:
         glow = QGraphicsDropShadowEffect(lab)
         glow.setColor(QColor(GLOW_COLOUR))
-        glow.setBlurRadius(16)
+        glow.setBlurRadius(6)
         glow.setOffset(0, 0)
         lab.setGraphicsEffect(glow)
-        pulse = QPropertyAnimation(glow, b"blurRadius", lab)
-        pulse.setStartValue(6.0)
-        pulse.setKeyValueAt(0.5, 24.0)
-        pulse.setEndValue(6.0)
-        pulse.setDuration(GLOW_PERIOD_MS)
-        pulse.setEasingCurve(QEasingCurve.InOutSine)
-        pulse.setLoopCount(-1)
-        pulse.start()
-        lab.pulse = pulse                            # kept alive with the dot
+        lab.pulse = _breath().add(glow, QGraphicsDropShadowEffect.setBlurRadius, 6.0, 24.0)
     return lab
 
 
@@ -1128,10 +1167,11 @@ def left_button_down() -> bool | None:
 
 
 class EdgeLine(QWidget):
-    """Edge mode: the thin line the tucked-away list leaves on the screen's edge, in the
-    colour of what waits (the header's dot: orange, blue) or grey. Clicks go through it
-    to the window under it (a scrollbar is often there): the panel watches where the
-    pointer rests instead (ClaudePanel._edge_poll)."""
+    """Edge mode: the small tab the tucked-away list leaves on the screen's edge: a dot and
+    the header's large count ("2", need you), in the colour of what waits (amber, blue), or
+    a grey dot. It pulses with the list's alert. Clicks go through it to the window under it (a
+    scrollbar is often there): the panel watches where the pointer rests instead
+    (ClaudePanel._edge_poll), and the pointer on it brings the list out."""
 
     def __init__(self):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -1141,22 +1181,53 @@ class EdgeLine(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.colour = EDGE_IDLE
         self.side = "right"
-        self.hot = False                         # the pointer is on it: drawn wider
+        self.hot = False                         # the pointer is on it: it sticks out a little more
+        self.text = ""                           # the header's large count ("" none)
+        self.glow = 0.0                          # the list's alert, 0 to 1
+        self._font = _label("", bold=True, size=8.5).font()
 
-    def set_look(self, colour: str, side: str, hot: bool = False):
-        if (colour, side, hot) != (self.colour, self.side, self.hot):
-            self.colour, self.side, self.hot = colour, side, hot
+    def set_look(self, colour: str, side: str, hot: bool = False, text: str | None = None):
+        text = self.text if text is None else text
+        if (colour, side, hot, text) != (self.colour, self.side, self.hot, self.text):
+            self.colour, self.side, self.hot, self.text = colour, side, hot, text
             self.update()
+
+    def set_glow(self, glow: float):
+        if glow != self.glow:
+            self.glow = glow
+            self.update()
+
+    def tab_width(self) -> int:
+        """Its width: room for the dot, the count, and to stick out more under the pointer."""
+        text = QFontMetrics(self._font).horizontalAdvance(self.text) + 5 if self.text else 0
+        return max(EDGE_LINE_W - 12, 8 + 8 + text + 8) + 6
 
     def paintEvent(self, _ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        body = w - (0 if self.hot else 6)        # the part out on the screen
+        left = self.side == "left"
+        x = 0 if left else w - body
+        r = QRectF(x - 10 if left else x + 0.5, 0.5, body + 9.5, h - 1)   # its screen side off the edge: square
+        p.setClipRect(QRectF(0, 0, w, h))
+        p.setPen(QPen(_mix(BORDER, self.colour, 0.5 + 0.5 * self.glow), 1 + self.glow))
+        p.setBrush(QColor(SURFACE))
+        p.drawRoundedRect(r, 8, 8)
+        tint = QColor(self.colour)
+        tint.setAlpha(int(40 + 120 * self.glow))
+        p.setBrush(tint)
         p.setPen(Qt.NoPen)
-        rim, fill = (self.width(), self.width() - 1) if self.hot else (5, 4)
-        for w, inset, colour in ((rim, 0, QColor(0, 0, 0, 120)), (fill, 1, QColor(self.colour))):   # rim: seen on white
-            x = 0 if self.side == "left" else self.width() - w      # flush with the screen's edge
-            p.setBrush(colour)
-            p.drawRoundedRect(QRectF(x, inset, w, self.height() - 2 * inset), w / 2, w / 2)
+        p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 7, 7)
+        cx = (8 if left else x + 8)              # the dot, then the count, in the visible part
+        if left:
+            cx = body - (8 + 8 + (QFontMetrics(self._font).horizontalAdvance(self.text) + 5 if self.text else 0) + 8) + 8
+        p.setBrush(QColor(self.colour))
+        p.drawEllipse(QRectF(cx, h / 2 - 4, 8, 8))
+        if self.text:
+            p.setPen(QColor(self.colour) if not T.get("light") else QColor(T["text"]))
+            p.setFont(self._font)
+            p.drawText(QRectF(cx + 13, 0, w, h), Qt.AlignVCenter | Qt.AlignLeft, self.text)
 
     def showEvent(self, ev):
         super().showEvent(ev)
@@ -1187,6 +1258,7 @@ class ClaudePanel(QWidget):
         self.setAttribute(Qt.WA_AlwaysShowToolTips)       # it is never the active window
         self.setAttribute(Qt.WA_MacAlwaysShowToolWindow)  # macOS hides tool windows of inactive apps
         self.setAttribute(Qt.WA_TranslucentBackground)
+        self.theme = apply_theme(cb.load_panel_state()["theme"])   # this computer's colours
         self.setStyleSheet(PANEL_CSS)
         frame = QFrame()
         frame.setObjectName("panel")
@@ -1196,6 +1268,13 @@ class ClaudePanel(QWidget):
         outer.addWidget(frame)
         self.frame = frame
         self.edge = None                         # the status edge's colour, None: no edge
+        self._glow = 0.0                         # the alert's brightness now, 0 to 1 (paintEvent)
+        self._seen_urgent: set = set()           # the chats waiting for you it already pulsed for
+        self._pulse_at = None                    # time.monotonic() the last pulse began, None: none running
+        self._breathe = False                    # a chat needs you: the edge breathes after the pulse
+        self._breath_from = 0.0
+        self._alert_timer = QTimer(self)
+        self._alert_timer.timeout.connect(self._alert_tick)
         self.box = QVBoxLayout(frame)
         self.box.setContentsMargins(6, 6 + EDGE_W // 2, 6, 6)
         self.content = None
@@ -1322,11 +1401,13 @@ class ClaudePanel(QWidget):
         if self.line is None:
             self.line = EdgeLine()
         side = anchor["side"] if anchor else "right"
-        kinds = {x.kind for x in cb.actionable(self.buddy.waiting)}
-        kind = next((k for k in HEAD_KINDS if k in kinds), None)
-        self.line.set_look(DOT_COLOURS[kind] if kind else EDGE_IDLE, side, self._rest_since is not None)
+        counts = {kind: n for n, _w, kind in cb.head_counts(self.buddy.waiting)}
+        kind = next((k for k in HEAD_KINDS if counts.get(k)), None)   # the header's large count: "2" need you
+        self.line.set_look(DOT_COLOURS[kind] if kind else EDGE_IDLE, side, self._rest_since is not None,
+                           str(counts[kind]) if kind else "")
+        self.line.set_glow(self._glow if kind else 0.0)
         x, y, w, h = cb.edge_line_rect(self.y() + SHADOW, _rect(screen.availableGeometry()), side,
-                                       w=EDGE_LINE_W, h=EDGE_LINE_H)
+                                       w=self.line.tab_width(), h=EDGE_LINE_H)
         self.line.setGeometry(x, y, w, h)
         self.line.show()
         self.line.raise_()
@@ -1461,11 +1542,21 @@ class ClaudePanel(QWidget):
         if dragged:
             g = self.frameGeometry()
             screen = QApplication.screenAt(g.center()) or QApplication.primaryScreen()
-            self.anchor = cb.panel_anchor(g.x(), g.y(), g.width(), _rect(screen.availableGeometry()))
+            area = _rect(screen.availableGeometry())
+            self.anchor = cb.panel_anchor(g.x(), g.y(), g.width(), area)
+            snap = cb.snap_side(g.x() + SHADOW, g.width() - 2 * SHADOW, area, near=SNAP_PX)
+            if self.mode == "floating" and snap:     # pushed against the screen's side: tucks away there
+                self.anchor = dict(self.anchor, side=snap, x=area[0] if snap == "left" else area[0] + area[2])
+                self.mode, self.tucked = "edge", False   # out until the pointer leaves it
+            elif self.mode == "edge" and not cb.snap_side(g.x() + SHADOW, g.width() - 2 * SHADOW, area,
+                                                          near=UNSNAP_PX):
+                self.mode = "floating"               # dragged well away from the side: floats there
+                self._hide_line()
             self._save()
         if dragged or self._stale:
             self._stale = False
             self.refresh()
+            self._watch_edge()
 
     def set_locked(self, on: bool):
         self.locked = bool(on)
@@ -1480,7 +1571,24 @@ class ClaudePanel(QWidget):
     def _save(self):
         cb.save_panel_state({"anchor": self.anchor, "locked": self.locked, "mode": self.mode,
                              "dock": self.dock_choice, "color": self.color_choice, "hidden": self.list_hidden,
-                             "desk_open": self.desk_open})
+                             "desk_open": self.desk_open, "theme": self.theme})
+
+    def set_theme(self, name: str):
+        """Colours: the list, the Desk and the docked strips take theme `name` at once; remembered."""
+        self.theme = apply_theme(name)
+        self._save()
+        self.setStyleSheet(PANEL_CSS)
+        desk = self.buddy.desk
+        if desk is not None:
+            desk.setStyleSheet(DESK_CSS)
+            desk.refresh(force=True)
+        if self.dock is not None:
+            for bar in self.dock.bars.values():
+                bar.setStyleSheet(PANEL_CSS + DOCK_CSS)
+            self.dock.sync()
+        if self.line is not None:
+            self.line.update()
+        self.refresh()
 
     def toggle_desk(self):
         """Unfold the Desk under the list, or fold it back; remembered."""
@@ -1538,26 +1646,103 @@ class ClaudePanel(QWidget):
         add_version_line(menu, self.buddy)
         menu.exec_(ev.globalPos())
 
-    def paintEvent(self, _ev):
-        """A soft shadow, the raised surface, the status edge along its top, its border."""
+    def paintEvent(self, ev):
+        """The frame (drawn once, see _frame_picture), then the alert's halo while it pulses."""
         p = QPainter(self)
+        p.setClipRegion(ev.region())
+        p.drawPixmap(0, 0, self._frame_picture())
+        glow = self._glow if self.edge else 0.0
+        if glow:
+            self._paint_frame(p, glow)
+
+    def _frame_picture(self) -> QPixmap:
+        key = (self.size(), self.frame.geometry(), self.edge, THEME, self.devicePixelRatioF())
+        if getattr(self, "_picture_key", None) != key:
+            ratio = self.devicePixelRatioF()
+            pic = QPixmap(round(self.width() * ratio), round(self.height() * ratio))
+            pic.setDevicePixelRatio(ratio)
+            pic.fill(Qt.transparent)
+            q = QPainter(pic)
+            self._paint_frame(q, 0.0, shadow=True)
+            q.end()
+            self._picture, self._picture_key = pic, key
+        return self._picture
+
+    def _paint_frame(self, p, glow: float, shadow: bool = False):
+        """A soft shadow, the raised surface, the status edge along its top, its border; with
+        glow (the alert), a halo in the edge's colour, a thicker edge, a brighter border."""
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
         r = QRectF(self.frame.geometry())
-        for i in range(SHADOW, 0, -1):           # layers that add up: darker near the list
-            p.setBrush(QColor(0, 0, 0, 14))
+        for i in range(SHADOW, 0, -1) if shadow else ():   # layers that add up: darker near the list
+            p.setBrush(QColor(0, 0, 0, T["shadow"]))
             p.drawRoundedRect(r.adjusted(-i, -i + 2, i, i + 2), 8 + i, 8 + i)
+        p.setBrush(Qt.NoBrush)
+        for i in range(1, SHADOW + 1) if glow else ():    # the alert: a halo in the edge's colour
+            c = QColor(self.edge)
+            c.setAlpha(int(glow * 90 * (1 - (i - 1) / SHADOW)))
+            p.setPen(QPen(c, 1.5))
+            p.drawRoundedRect(r.adjusted(-i, -i, i, i), 8 + i, 8 + i)
+        p.setPen(Qt.NoPen)
         path = QPainterPath()
         path.addRoundedRect(r, 8, 8)
-        p.fillPath(path, QColor(SURFACE))
+        if not glow:
+            p.fillPath(path, QColor(SURFACE))
         if self.edge:
             p.save()
             p.setClipPath(path)
-            p.fillRect(QRectF(r.x(), r.y(), r.width(), EDGE_W), QColor(self.edge))
+            p.fillRect(QRectF(r.x(), r.y(), r.width(), EDGE_W + 2 * glow), QColor(self.edge))
             p.restore()
-        p.setPen(QPen(QColor(BORDER), 1))
+        p.setPen(QPen(_mix(BORDER, self.edge, glow) if glow else QColor(BORDER), 1 + glow))
         p.setBrush(Qt.NoBrush)
         p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+
+    def _update_alert(self):
+        """A chat starts waiting for you (needs you, back from the Desk, or to review): the
+        edge and border pulse PULSES times. While one needs you, the edge then breathes. Not
+        while reminders are paused."""
+        b = self.buddy
+        urgent = {w.desktop_id for w in b.waiting
+                  if w.kind in (cb.KIND_NEEDS_YOU, cb.KIND_DUE) or (w.kind == cb.KIND_REVIEW and not w.read)}
+        new, self._seen_urgent = urgent - self._seen_urgent, urgent
+        quiet = b.paused()
+        if new and not quiet:
+            self._pulse_at = time.monotonic()
+        breathe = not quiet and any(w.kind in (cb.KIND_NEEDS_YOU, cb.KIND_DUE) for w in b.waiting)
+        if breathe and not self._breathe:
+            self._breath_from = time.monotonic()
+        self._breathe = breathe
+        if (self._pulse_at is not None or self._breathe) and not self._alert_timer.isActive():
+            self._alert_timer.start(ALERT_TICK_MS)
+
+    def _alert_tick(self):
+        t, glow = time.monotonic(), 0.0
+        if self._pulse_at is not None:
+            d = t - self._pulse_at
+            if d < PULSES * PULSE_S:
+                glow = 0.5 - 0.5 * math.cos(2 * math.pi * d / PULSE_S)
+            else:
+                self._pulse_at, self._breath_from = None, t
+        if self._pulse_at is None:
+            if self._breathe:
+                glow = BREATH_MAX * (0.5 - 0.5 * math.cos(2 * math.pi * (t - self._breath_from) / BREATH_S))
+            else:
+                self._alert_timer.stop()
+        shown = self.isVisible() or (self.line is not None and self.line.isVisible())
+        if not shown:
+            self._alert_timer.stop()             # the next refresh starts it again
+            glow = 0.0
+        self._set_glow(glow)
+
+    def _set_glow(self, glow: float):
+        if glow == self._glow:
+            return
+        self._glow = glow
+        if self.isVisible() and self.edge:       # only the halo, the edge and the border are drawn again
+            inner = self.frame.geometry().adjusted(3, EDGE_W + 4, -3, -3)
+            self.update(QRegion(self.rect()).subtracted(QRegion(inner)))
+        if self.line is not None and self.line.isVisible():
+            self.line.set_glow(glow)
 
     def _edge_colour(self) -> str | None:
         """Amber when a chat needs you (or is back from the Desk), blue when one is to review,
@@ -1573,13 +1758,14 @@ class ClaudePanel(QWidget):
         b = self.buddy
         self.edge = self._edge_colour()
         self.update()
+        self._update_alert()
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(2)
         tip = ("Click to show the list" if self.collapsed else "Click to fold into one line") + \
               ("\nPosition locked: right-click to unlock" if self.locked else
-               "\nDrag to move it · right-click for options")
+               "\nDrag to move it; against the screen's side, it tucks away there\nRight-click for options")
         problems = b.read_lines()
         if problems:
             tip += "".join("\n⚠ " + (f"{who}: " if who else "") + text for who, text in problems)
@@ -1594,9 +1780,9 @@ class ClaudePanel(QWidget):
             extra = [cb.current_text(b.current)] if b.current else []
             pill = _label("", bold=True)
             pill.setTextFormat(Qt.RichText)
-            pill.setText(f'<span style="color:{colour or "#faf9f5"}">{html.escape(headline)}</span>'
+            pill.setText(f'<span style="color:{colour or T["text"]}">{html.escape(headline)}</span>'
                          + "".join(f'<span style="color:{SEP_COLOUR}"> · </span>{html.escape(x)}' for x in extra)
-                         + ('<span style="color:#b8b5ab"> · paused</span>' if b.paused() else ""))
+                         + (f'<span style="color:{T["text2"]}"> · paused</span>' if b.paused() else ""))
             head.setToolTip(self.head_text + "\n" + tip)
             hl.addWidget(pill, 1)
         else:                                        # the headline, big, and the rest small under it
@@ -1790,7 +1976,7 @@ class ClaudePanel(QWidget):
         rl.setSpacing(7)
         rl.addWidget(_dot(c.kind, c.doing, False, c.read) if c.kind else _label("○", colour=IDLE_COLOUR, size=8))
         lit = c.kind is not None and not (c.kind == cb.KIND_REVIEW and c.read) and c.kind != cb.KIND_HANDED
-        rl.addWidget(_elided(_label("", colour="" if lit else "#a29f96", size=9),
+        rl.addWidget(_elided(_label("", colour="" if lit else T["text3"], size=9),
                              ("↳ " if c.side else "") + title, PANEL_W - 110), 1)
         rl.addWidget(_label("working" if c.kind == cb.KIND_WORKING else _ago(now, c.activity_ms), name="age", size=8))
         row.clicked.connect(lambda sid=c.desktop_id: self.buddy.open(sid))
@@ -1889,9 +2075,15 @@ def add_style_menu(menu, panel):
     """A "List style" submenu: floating, edge, docked (Windows), the current one checked;
     with sync on, a "Chats from" submenu too: this computer only, or all the user's
     computers in one list."""
+    colours = menu.addMenu("Colours")
+    for key, (text, _t) in THEMES.items():
+        act = colours.addAction(text)
+        act.setCheckable(True)
+        act.setChecked(panel.theme == key)
+        act.triggered.connect(lambda _=False, k=key: panel.set_theme(k))
     sub = menu.addMenu("List style")
     styles = [("floating", "Floating list (movable)"),
-              ("edge", "Hidden on the edge (a thin line; rest the pointer on it to show the list)")]
+              ("edge", "Hidden on the edge (a small tab; rest the pointer on it to show the list)")]
     if os.name == "nt":
         styles.append(("docked", "Docked strip (windows stop at its edge)"))
     for mode, text in styles:
@@ -1926,19 +2118,19 @@ def add_hide_action(menu, panel):
 # --------------------------------------------------------------------------- #
 # The Desk: pinned for later, gone quiet, done this week, in a window of its own
 # --------------------------------------------------------------------------- #
-DESK_CSS = """
-QWidget#desk { background: #262624; }
+DESK_CSS_T = Template("""
+QWidget#desk { background: $desk_bg; }
 QScrollArea, QWidget#deskbody { border: none; background: transparent; }
-QLabel { color: #faf9f5; background: transparent; }
-QLabel#detail, QLabel#age, QLabel#more, QLabel#tick { color: #b8b5ab; }
-QLabel#section { color: #ece9e1; }
-QLabel#pill { color: #e9b44c; border: 1px solid #6b5626; border-radius: 4px; padding: 0px 6px; }
-QLabel#nodate { color: #b8b5ab; border: 1px solid #55534e; border-radius: 4px; padding: 0px 6px; }
-QFrame#row { border-radius: 6px; background: #30302e; }
-QFrame#row:hover { background: #42413d; }
-QFrame#act { border-radius: 4px; border: 1px solid #55534e; background: transparent; }
-QFrame#act:hover { background: #4a4945; }
-"""
+QLabel { color: $text; background: transparent; }
+QLabel#detail, QLabel#age, QLabel#more, QLabel#tick { color: $text2; }
+QLabel#section { color: $desk_section; }
+QLabel#pill { color: $needs; border: 1px solid $desk_pill_border; border-radius: 4px; padding: 0px 6px; }
+QLabel#nodate { color: $text2; border: 1px solid $border; border-radius: 4px; padding: 0px 6px; }
+QFrame#row { border-radius: 6px; background: $desk_row; }
+QFrame#row:hover { background: $hover; }
+QFrame#act { border-radius: 4px; border: 1px solid $border; background: transparent; }
+QFrame#act:hover { background: $tab_on; }
+""")
 DESK_W, DESK_H = 520, 620
 
 
@@ -2198,13 +2390,83 @@ PROJECT_WORDS = {cb.KIND_NEEDS_YOU: "needs you", cb.KIND_REVIEW: "to review", cb
 IDLE_COLOUR = "#807e77"        # a chat with nothing for you in the Projects tab
 
 
-DOCK_CSS = """
-QFrame#dock { background: #353432; border: 1px solid #55534e; }
-QFrame#chip { border-radius: 6px; background: #403f3c; }
-QFrame#chip:hover { background: #4a4945; }
-"""
+DOCK_CSS_T = Template("""
+QFrame#dock { background: $surface; border: 1px solid $border; }
+QFrame#chip { border-radius: 6px; background: $chip; }
+QFrame#chip:hover { background: $chip_hover; }
+""")
 DOCK_ROW_H = 34                # one chat in a side strip
 DOCK_CHIP_W = 170              # one chat in a top or bottom strip
+
+
+# --------------------------------------------------------------------------- #
+# Colour themes, picked per computer in the list's right-click menu ("Colours")
+# --------------------------------------------------------------------------- #
+_CLAUDE = dict(
+    surface="#353432", border="#55534e", text="#faf9f5", text2="#b8b5ab", text3="#a29f96", hover="#42413d",
+    done_hover="#4f4e49", tab_on="#4a4945", chip="#403f3c", chip_hover="#4a4945", chip_on="#57554f",
+    chip_on_border="#6e6c66", hairline="#45443f", bar_idle="#4a4945", sep="#75736c", idle="#807e77",
+    age_recent="#d6d3ca", age_old="#9c9a92", client="#d6d3ca", client_border="#5f5d57", edge_idle="#a29f96",
+    needs="#e9b44c", review="#7aa7e0", finished="#9c9a92", working="#d6d3ca", handed="#a17a1d", glow="#eaa53a",
+    warn="#fca5a5", desk_bg="#262624", desk_row="#30302e", desk_section="#ece9e1", desk_pill_border="#6b5626",
+    shadow=14, light=False)
+THEMES = {
+    "claude": ("Claude dark", _CLAUDE),
+    "orange": ("Claude orange (needs you in Claude's orange)",
+               dict(_CLAUDE, needs="#d97757", glow="#e0825f", desk_pill_border="#6b3a2a")),
+    "light": ("Light", dict(
+        surface="#ffffff", border="#d9d6cc", text="#1f1e1d", text2="#5e5d59", text3="#73726c", hover="#f0eee6",
+        done_hover="#e8e6dc", tab_on="#ebe9e1", chip="#f0eee6", chip_hover="#e8e6dc", chip_on="#e0ddd3",
+        chip_on_border="#c9c6bb", hairline="#ebe9e1", bar_idle="#d9d6cc", sep="#a3a199", idle="#b8b5ab",
+        age_recent="#3d3d3a", age_old="#73726c", client="#3d3d3a", client_border="#c9c6bb", edge_idle="#8a8880",
+        needs="#b7791f", review="#2f6fbf", finished="#8a8880", working="#5e5d59", handed="#9a6b12", glow="#d99a2b",
+        warn="#c0392b", desk_bg="#faf9f5", desk_row="#ffffff", desk_section="#1f1e1d", desk_pill_border="#e3c48a",
+        shadow=7, light=True)),
+    "midnight": ("Midnight (near black, more contrast)", dict(
+        surface="#1a1d24", border="#343a46", text="#ffffff", text2="#b9c0cc", text3="#9aa3b2", hover="#252a33",
+        done_hover="#2e343f", tab_on="#2c323d", chip="#232831", chip_hover="#2c323d", chip_on="#363d4a",
+        chip_on_border="#4a5262", hairline="#272c35", bar_idle="#343a46", sep="#5c6575", idle="#6b7485",
+        age_recent="#e2e6ec", age_old="#9aa3b2", client="#e2e6ec", client_border="#4a5262", edge_idle="#9aa3b2",
+        needs="#fbbf24", review="#60a5fa", finished="#9aa3b2", working="#e2e6ec", handed="#a17a1d", glow="#f59e0b",
+        warn="#fca5a5", desk_bg="#12141a", desk_row="#1a1d24", desk_section="#f1f3f6", desk_pill_border="#6b5a1e",
+        shadow=16, light=False)),
+}
+T: dict = {}                    # the theme in use (apply_theme)
+THEME = "claude"
+
+
+def apply_theme(name) -> str:
+    """Make theme `name` (a THEMES key; anything else: Claude dark) the one in use: its
+    colours in the constants, the dots and the style sheets. Windows already made take it
+    when they set their style sheet again (ClaudePanel.set_theme). Returns the name used."""
+    global THEME, SURFACE, BORDER, SEP_COLOUR, HAIRLINE, BAR_IDLE, GLOW_COLOUR, CLIENT_COLOUR, WARN_COLOUR
+    global EDGE_IDLE, IDLE_COLOUR, PANEL_CSS, DESK_CSS, DOCK_CSS
+    THEME = name if name in THEMES else "claude"
+    T.clear()
+    T.update(THEMES[THEME][1])
+    SURFACE, BORDER, SEP_COLOUR, HAIRLINE, BAR_IDLE = T["surface"], T["border"], T["sep"], T["hairline"], T["bar_idle"]
+    GLOW_COLOUR, CLIENT_COLOUR, WARN_COLOUR, EDGE_IDLE, IDLE_COLOUR = (T["glow"], T["client"], T["warn"],
+                                                                      T["edge_idle"], T["idle"])
+    DOT_COLOURS.update({cb.KIND_NEEDS_YOU: T["needs"], cb.KIND_REVIEW: T["review"], cb.KIND_FINISHED: T["finished"],
+                        cb.KIND_HANDED: T["handed"], cb.KIND_WORKING: T["working"], cb.KIND_DUE: T["needs"]})
+    AGE_COLOURS.update(recent=T["age_recent"], old=T["age_old"])
+    PANEL_CSS, DESK_CSS, DOCK_CSS = PANEL_CSS_T.substitute(T), DESK_CSS_T.substitute(T), DOCK_CSS_T.substitute(T)
+    return THEME
+
+
+def _mix(a: str, b: str, k: float) -> QColor:
+    """Colour a, moved k (0 to 1) of the way to colour b."""
+    ca, cb_ = QColor(a), QColor(b)
+    return QColor(*(round(x + (y - x) * k) for x, y in ((ca.red(), cb_.red()), (ca.green(), cb_.green()),
+                                                        (ca.blue(), cb_.blue()))))
+
+
+def _ink(colour: str) -> str:
+    """A computer's colour as text: darker on a light theme, so a pale one stays readable."""
+    return QColor(colour).darker(170).name() if T.get("light") else colour
+
+
+apply_theme("claude")
 
 
 class DockBar(QWidget):

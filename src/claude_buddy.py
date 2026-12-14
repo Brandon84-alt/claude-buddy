@@ -1011,6 +1011,17 @@ def panel_anchor(x: int, y: int, w: int, screen) -> dict:
     return {"x": x + w if right else x, "y": y, "side": "right" if right else "left"}
 
 
+def snap_side(x: int, w: int, screen, *, near: int) -> str | None:
+    """"left" or "right" when a list w wide at x is within `near` pixels of that side of
+    screen (sx, sy, sw, sh), or past it; else None."""
+    sx, _sy, sw, _sh = screen
+    if x <= sx + near:
+        return "left"
+    if x + w >= sx + sw - near:
+        return "right"
+    return None
+
+
 def anchor_point(anchor: dict) -> tuple:
     """A point inside the anchored panel, to find which screen it is on."""
     return (anchor["x"] - 1 if anchor["side"] == "right" else anchor["x"], anchor["y"])
@@ -1043,7 +1054,7 @@ def load_panel_state(path=None) -> dict:
     <data_dir>/claude_buddy_panel.json; a missing or malformed file is the default:
     top-right corner, not locked, the panel_mode setting, shown."""
     state = {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False,
-             "desk_open": False}
+             "desk_open": False, "theme": None}
     try:
         with open(path or os.path.join(data_dir(), PANEL_FILE), encoding="utf-8-sig") as f:
             raw = json.load(f)
@@ -1063,6 +1074,8 @@ def load_panel_state(path=None) -> dict:
         if isinstance(dock, dict) else {}
     color = raw.get("color")
     state["color"] = color if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color) else None
+    theme = raw.get("theme")
+    state["theme"] = theme if isinstance(theme, str) and re.fullmatch(r"[a-z]{1,16}", theme) else None
     state["hidden"] = raw.get("hidden") is True
     state["desk_open"] = raw.get("desk_open") is True
     return state
@@ -1079,7 +1092,8 @@ def save_panel_state(state: dict, path=None) -> bool:
                        "mode": state.get("mode") if state.get("mode") in PANEL_MODES else None,
                        "dock": {k: v for k, v in (state.get("dock") or {}).items() if v in DOCK_EDGES},
                        "color": state.get("color"), "hidden": bool(state.get("hidden")),
-                       "desk_open": bool(state.get("desk_open"))}, f)
+                       "desk_open": bool(state.get("desk_open")),
+                       "theme": state.get("theme") if isinstance(state.get("theme"), str) else None}, f)
         os.replace(tmp, path)
         return True
     except OSError:
