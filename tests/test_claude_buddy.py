@@ -174,6 +174,111 @@ class ScanTest(unittest.TestCase):
             self.assertEqual(cb.session_roots({"TT_CLAUDE_SESSIONS_DIR": os.path.join(tmp, "x")}), [])
 
 
+def _ended(n, **over):
+    """n chats whose turn ended an hour ago (Claude wrote last), as parse_session reads them."""
+    now = int(time.time() * 1000)
+    return [cb.parse_session(_session(lastActivityAt=now - 60 * MIN, latestUserFrameAt=now - 70 * MIN, **over))
+            for _ in range(n)]
+
+
+class ReadProblemTest(unittest.TestCase):
+    """A Claude app update that changes the session files shows as a warning, never as an empty list."""
+
+    def setUp(self):
+        self.now = int(time.time() * 1000)
+        self.mtime = self.now / 1000 - 60                    # changed a minute ago
+
+    def problem(self, metas, unseen=0):
+        return cb.read_problem(cb.read_stats([(self.mtime, m) for m in metas], self.now), unseen)
+
+    def test_files_as_claude_writes_them_today(self):
+        self.assertIsNone(self.problem(_ended(5)))
+        self.assertIsNone(self.problem(_ended(2, postTurnSummary=None) + _ended(1)))
+        self.assertIsNone(self.problem([]))                   # no chat yet: nothing to say
+        old = cb.read_stats([(self.mtime - 8 * 24 * 3600, None)], self.now)
+        self.assertEqual((old["files"], old["recent"], cb.read_problem(old)), (1, 0, None))   # not used for a week
+
+    def test_files_that_no_longer_read(self):
+        self.assertEqual(self.problem([None, None]), cb.READ_UNREADABLE)
+        self.assertIsNone(self.problem([None] + _ended(1)))   # one caught mid-write: the others read
+
+    def test_status_moved(self):
+        self.assertEqual(self.problem(_ended(3, postTurnSummary=None)), cb.READ_NO_STATUS)
+        self.assertIsNone(self.problem(_ended(2, postTurnSummary=None)))     # too few to tell
+        running = [cb.parse_session(_session(lastActivityAt=self.now - 60 * MIN, latestUserFrameAt=self.now - 60 * MIN,
+                                             postTurnSummary=None)) for _ in range(4)]
+        self.assertIsNone(self.problem(running))              # the user wrote last: no status yet
+        fresh = [cb.parse_session(_session(lastActivityAt=self.now - MIN, latestUserFrameAt=self.now - 2 * MIN,
+                                           postTurnSummary=None)) for _ in range(4)]
+        self.assertIsNone(self.problem(fresh))                # its summary may come in a moment
+        archived = _ended(4, postTurnSummary=None, isArchived=True)
+        self.assertIsNone(self.problem(archived))
+
+    def test_a_state_it_does_not_know(self):
+        uid = str(uuid.uuid4())
+        renamed = _ended(1, lastAssistantUuid=uid, postTurnSummary={"status_category": "needs_input",
+                                                                     "needs_action": "x", "summarizes_uuid": uid})
+        self.assertIsNone(renamed[0].waiting)                 # what made the list go quiet
+        self.assertEqual(self.problem(_ended(2) + renamed), cb.READ_UNKNOWN.format("“needs_input”"))
+        odd = _ended(1, postTurnSummary={"status_category": "<b>x</b>"})
+        self.assertEqual(self.problem(odd), cb.READ_UNKNOWN.format("“?”"))
+
+    def test_chats_claude_works_in_without_a_file(self):
+        self.assertIsNone(self.problem(_ended(3), unseen=1))
+        self.assertEqual(self.problem(_ended(3), unseen=2), cb.READ_NOT_FOUND)
+
+    def test_unseen_desktop_chats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = int(time.time() * 1000)
+
+            def transcript(name, entrypoint, age_min=5, project="C--Dev-x"):
+                os.makedirs(os.path.join(tmp, project), exist_ok=True)
+                path = os.path.join(tmp, project, name + ".jsonl")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(json.dumps({"type": "queue-operation"}) + "\n{half a line\n")
+                    f.write(json.dumps({"type": "user", "entrypoint": entrypoint}) + "\n")
+                t = now / 1000 - age_min * 60
+                os.utime(path, (t, t))
+
+            transcript("a1", "claude-desktop")                 # a Code-tab chat with no session file
+            transcript("a2", "claude-desktop", project="C--Dev-y")
+            transcript("known", "claude-desktop")              # has one
+            transcript("t1", "cli")                            # Claude Code in a terminal
+            transcript("old", "claude-desktop", age_min=3 * 60)
+            os.makedirs(os.path.join(tmp, "C--Dev-x", "a1", "subagents"))     # helpers' transcripts: not chats
+            self.assertEqual(cb.unseen_desktop_chats({"known"}, now, dirs=[tmp]), 2)
+            self.assertEqual(cb.unseen_desktop_chats({"known", "a1", "a2"}, now, dirs=[tmp]), 0)
+            self.assertEqual(cb.unseen_desktop_chats(set(), now, dirs=[os.path.join(tmp, "nope")]), 0)
+
+    def test_read_check_waits_before_it_counts(self):
+        class Scanner:
+            all, stats = [], cb.read_stats([], 0)
+
+        sc = Scanner()
+        check = cb.ReadCheck(dirs=[], polls=3)
+        sc.stats = cb.read_stats([(self.mtime, None)], self.now)
+        self.assertEqual([check.update(sc, self.now + i) for i in range(3)], [None, None, cb.READ_UNREADABLE])
+        sc.stats = cb.read_stats([(self.mtime, m) for m in _ended(1)], self.now)
+        self.assertIsNone(check.update(sc, self.now + 4))     # fixed: at once
+        found = iter([2, 2, 0])
+        with mock.patch.object(cb, "unseen_desktop_chats", lambda *a, **k: next(found)):
+            check = cb.ReadCheck(polls=1, every_ms=10 * MIN)
+            self.assertIsNone(check.update(sc, self.now))                 # one look: not yet
+            self.assertIsNone(check.update(sc, self.now + MIN))           # no new look before every_ms
+            self.assertEqual(check.update(sc, self.now + 10 * MIN), cb.READ_NOT_FOUND)   # two looks agree
+            self.assertIsNone(check.update(sc, self.now + 20 * MIN))
+
+    def test_other_computers_problems(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, label, age, read in (("CPC-X", "Cloud PC", MIN, cb.READ_NO_STATUS),
+                                           ("Old-Mac", "Mac", 30 * MIN, cb.READ_UNREADABLE),
+                                           ("Fine", "Fine", MIN, "")):
+                with open(os.path.join(tmp, cb.shared_file_name(name)), "w", encoding="utf-8") as f:
+                    json.dump({"machine": name, "label": label, "updated_ms": NOW - age,
+                               "status": {"update": "up to date", "read": read}}, f)
+            self.assertEqual(cb.remote_read_problems(tmp, "Here", NOW), [("Cloud PC", cb.READ_NO_STATUS)])
+
+
 class ReminderTest(unittest.TestCase):
     def setUp(self):
         self.r = cb.Reminders(cb.Settings(first_after_min=5, repeat_every_min=20, max_reminders=3,
@@ -1493,6 +1598,73 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertTrue(other.has_lock())
         other.release()
         buddy.stop()
+
+    def test_says_so_when_it_cannot_read_the_chats(self):
+        with open(self.session_path, "w", encoding="utf-8") as f:
+            f.write('{"sessionId": 42')                       # what an app update could leave
+        tray = FakeTray()
+        buddy = cbq.ClaudeBuddy(tray, integrated=False)
+        for _ in range(cb.READ_POLLS - 1):
+            buddy.tick()
+        self.assertEqual((buddy.read_problem, tray.shown), (None, []))   # maybe a file caught mid-write
+        buddy.tick()
+        buddy.tick()
+        self.assertEqual(buddy.read_problem, cb.READ_UNREADABLE)
+        self.assertEqual([h for h, _b in tray.shown], ["Claude Buddy can't read your Claude chats"])   # once
+        self.assertIsNone(tray.last_message_tag)               # a click on it opens no chat
+        self.assertEqual(buddy.summary(), "Can't tell which Claude chats wait on you")
+        self.assertEqual(buddy.read_lines(), [(None, cb.READ_UNREADABLE)])
+        with open(self.session_path, "w", encoding="utf-8") as f:
+            json.dump(self.session, f)
+        buddy.tick()
+        self.assertEqual((buddy.read_problem, len(buddy.waiting)), (None, 1))
+        with open(os.path.join(self.data_dir, cb.UPDATE_LOG), encoding="utf-8") as f:
+            logged = [line.split(" ", 2)[2].strip() for line in f if "reading Claude's chats" in line]
+        self.assertEqual(logged, [f"reading Claude's chats ({cb.VERSION}): {cb.READ_UNREADABLE}",
+                                  f"reading Claude's chats ({cb.VERSION}): works again"])
+        buddy.stop()
+
+    def test_panel_shows_why_chats_may_be_missing(self):
+        with open(self.session_path, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        script = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {_SRC!r})\n"
+            "from PyQt5.QtCore import QObject, pyqtSignal\n"
+            "from PyQt5.QtWidgets import QApplication, QLabel, QMenu\n"
+            "app = QApplication([])\n"
+            "import claude_buddy as cb, claude_buddy_qt as cbq\n"
+            "cb.claude_in_front = lambda exe=None: False\n"
+            "cb.claude_app_open = lambda **k: True\n"
+            "class Tray(QObject):\n"
+            "    messageClicked = pyqtSignal()\n"
+            "    def showMessage(self, *a): pass\n"
+            "    def icon(self): return None\n"
+            "b = cbq.ClaudeBuddy(Tray(), integrated=False)\n"
+            "b.has_lock()\n"
+            "p = cbq.ClaudePanel(b)\n"
+            "b.tick()\n"
+            "out = {'first_poll': p.isVisible()}\n"
+            "for _ in range(cb.READ_POLLS):\n"
+            "    b.tick()\n"
+            "texts = lambda w: [l.text() for l in w.findChildren(QLabel)]\n"
+            "m = QMenu(); b.fill_menu(m)\n"
+            "out.update(shown=p.isVisible(), waiting=len(b.waiting), lines=[texts(l) for l in p.warn_lines],\n"
+            "           head='⚠' in texts(p.head), menu=m.actions()[0].text(), enabled=m.actions()[0].isEnabled(),\n"
+            "           head_text=p.head_text, empty=m.actions()[2].text())\n"
+            "p.toggle()\n"
+            "out['folded'] = ['⚠' in texts(p.head), p.warn_lines]\n"
+            "b.stop()\n"
+            "print(json.dumps(out))\n")
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        p = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(out, {"first_poll": False, "shown": True, "waiting": 0,     # nothing waits, but it says why
+                               "lines": [["⚠ " + cb.READ_UNREADABLE]], "head": True,
+                               "menu": "⚠ " + cb.READ_UNREADABLE, "enabled": False,
+                               "head_text": "can't tell what waits", "empty": "No chat it can read waits on you",
+                               "folded": [True, []]})
 
     def test_one_list_with_another_computer(self):
         shared = os.path.join(self.tmp, "OneDrive", "Claude Buddy")

@@ -99,7 +99,8 @@ def check() -> int:
     for r in roots or ["(none found)"]:
         print(f"  {r}")
     now = now_ms()
-    sessions = cb.SessionScanner(max_age_days=st.list_max_age_days).scan(now)
+    scanner = cb.SessionScanner(max_age_days=st.list_max_age_days)
+    sessions = scanner.scan(now)
     waiting = cb.waiting_list(sessions, include_review=st.include_review_ready, now_ms=now,
                               max_age_days=st.list_max_age_days)
     tracker = cb.claim_active(os.path.join(cb.data_dir(), cb.CLAIM_FILE), time.time(), max(90.0, 3 * st.poll_s))
@@ -110,6 +111,13 @@ def check() -> int:
           f"in view: {(cb.in_view(sessions) or '-')[:14]}, tracker reminds: {'yes' if tracker else 'no'}")
     for w in waiting:
         print(f"  {w.desktop_id[:14]}  {w.kind:9}  waiting {cb.age_text(now - w.since_ms)}")
+    s = scanner.stats
+    unseen = cb.unseen_desktop_chats({m.cli_id for m in scanner.all if m.cli_id}, now)
+    problem = cb.read_problem(s, unseen)
+    print(f"reading Claude's chats: {'PROBLEM: ' + problem if problem else 'ok'} "
+          f"({s['recent']} chat files changed in 7 days, {s['readable']} read; {s['with_status']} of "
+          f"{s['ended']} ended turns with a status" + (f", unknown: {', '.join(s['unknown'])}" if s['unknown'] else "")
+          + f"; {unseen} Code-tab chats in the last 2 h with no file)")
     if st.sync_dir:
         name = cb.machine_name()
         shared = cb.read_shared(st.sync_dir, name, now)
@@ -124,6 +132,8 @@ def check() -> int:
                 print(f"  its auto-update: {status['update']}")
             for problem in status.get("problems") or []:
                 print(f"  it cannot read: {problem}")
+            if status.get("read"):
+                print(f"  it cannot read its Claude chats: {status['read']}")
         for problem in cb.folder_problems(st.sync_dir, name):
             print(f"this computer cannot read: {problem}")
         print(f"other computers' waiting chats: {len(shared)}"

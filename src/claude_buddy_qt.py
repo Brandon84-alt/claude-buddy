@@ -64,6 +64,7 @@ RINGS = (cb.KIND_HANDED, cb.KIND_WORKING)     # a ring, not a dot: nothing for y
 GLOW_COLOUR = "#f59e0b"        # the "lit" dot of a chat that needs an answer
 GLOW_PERIOD_MS = 1800          # one slow breath of that glow
 CLIENT_COLOUR = "#d1d5db"      # Time Tracker's client tag on a chat
+WARN_COLOUR = "#fca5a5"        # "can't read Claude's chats" (cb.read_problem)
 EDGE_LINE_W, EDGE_LINE_H = 7, 56   # edge mode: the line the tucked list leaves on the screen's edge
 EDGE_SHOW_MS = 300             # the pointer resting on that line this long (no button down): the list comes out
 EDGE_HIDE_MS = 1000            # ... and away from the list this long: it tucks away again
@@ -151,6 +152,10 @@ class ClaudeBuddy(QObject):
         self.current = None                    # Time Tracker's current client here (read_current)
         self.timelog = None                    # cb.TimeLog: the Claude time log for Time Tracker
         self.remote_current: list = []         # [(label, text)] of the other computers' current client
+        self.readcheck = cb.ReadCheck()        # can it still read Claude's chats? (an app update can change them)
+        self.read_problem = None               # ... no: why, in one line (cb.read_problem)
+        self.remote_read: list = []            # [(label, why)] of the other computers that cannot
+        self._read_told = None                 # the problem already popped up (once per run)
         self.panel = None                      # the ClaudePanel its host made, for the mode in fill_menu
         self.update_status = ""                # the standalone app's last auto-update check, in words
         self.update_checked_ms = 0             # ... and when it ran
@@ -239,6 +244,7 @@ class ClaudeBuddy(QObject):
                     self.waiting, self.hidden, self.later, self.quiet, self.done_list = [], [], [], [], []
                     self.focus = None
                     self.current, self.remote_current = None, []
+                    self.readcheck, self.read_problem, self.remote_read = cb.ReadCheck(), None, []
                     self.changed.emit(0)
                 self.awake.emit(open_now)
             if not open_now:
@@ -267,6 +273,7 @@ class ClaudeBuddy(QObject):
             if self.share:
                 self.colors = {**cb.shared_colors(st.sync_dir, self.machine), self.here: self.share.color}
                 self.remote_current = cb.remote_current(st.sync_dir, self.machine, now)
+                self.remote_read = cb.remote_read_problems(st.sync_dir, self.machine, now)
             everyone = cb.with_shared(local, shared if st.list_remote else [],
                                       include_review=st.include_review_ready,
                                       now_ms=now, max_age_days=st.list_max_age_days)
@@ -297,10 +304,12 @@ class ClaudeBuddy(QObject):
                     self.write_time_log(now, on_screen)
                 except Exception:
                     pass
+                self.check_reading(now)
                 if self.share:
                     self.share.publish(local, now, self.done_marks,
                                        {"update": self.update_status,
-                                        "problems": cb.folder_problems(st.sync_dir, self.machine)},
+                                        "problems": cb.folder_problems(st.sync_dir, self.machine),
+                                        "read": self.read_problem or ""},
                                        cb.shared_current(self.current))
                 viewing = {on_screen} if on_screen else set()
                 if cb.remote_in_front(front):        # the Cloud PC's window: its own buddy shows them
@@ -319,6 +328,21 @@ class ClaudeBuddy(QObject):
         if now - self._errors.get(text, 0) >= 3600:
             self._errors[text] = now
             cb.log_update(f"poll failed ({cb.VERSION}): {text}")
+
+    def check_reading(self, now: int):
+        """Can it still read Claude's chats (cb.ReadCheck)? When it no longer can, or can again:
+        one line in the update log; a problem pops up once, unless reminders are paused (the
+        list, the tray icon's tooltip and menu show it all along)."""
+        problem = self.readcheck.update(self.scanner, now)
+        if problem == self.read_problem:
+            return
+        self.read_problem = problem
+        cb.log_update(f"reading Claude's chats ({cb.VERSION}): {problem or 'works again'}")
+        if problem and problem != self._read_told and not self.paused():
+            self._read_told = problem
+            self.tray.showMessage("Claude Buddy can't read your Claude chats", f"{problem}.\n{cb.READ_HINT}",
+                                  self.tray.icon(), TOAST_MS)
+            self.tray.last_message_tag = None        # a click on it opens no chat
 
     def toast(self, due, now):
         head, body = cb.toast_text(due, now)
@@ -482,9 +506,11 @@ class ClaudeBuddy(QObject):
     def summary(self) -> str:
         n = len(cb.actionable(self.waiting))
         text = (f"{n} Claude chat{'s' if n > 1 else ''} waiting on you" if n else
+                "Can't tell which Claude chats wait on you" if self.read_problem else
                 "No Claude chat waiting on you")
         hidden = self.panel is not None and self.panel.list_hidden
         return (text + (" (reminders paused)" if self.paused() else "")
+                + (" · ⚠ can't read Claude's chats" if self.read_problem and n else "")
                 + (f" · list hidden ({'click' if cb.MAC else 'right-click'} here to show it)" if hidden else ""))
 
     def fill_menu(self, menu):
@@ -492,8 +518,15 @@ class ClaudeBuddy(QObject):
         pause / resume."""
         menu.clear()
         now = now_ms()
+        for who, text in self.read_lines():
+            act = menu.addAction("⚠ " + (f"{who}: " if who else "") + text.replace("&", "&&"))
+            act.setEnabled(False)
+            act.setToolTip(cb.READ_HINT)
+        if self.read_problem or self.remote_read:
+            menu.addSeparator()
         if not self.waiting:
-            menu.addAction("No Claude chat is waiting on you").setEnabled(False)
+            menu.addAction("No chat it can read waits on you" if self.read_problem else
+                           "No Claude chat is waiting on you").setEnabled(False)
         else:
             need = len(cb.actionable(self.waiting))
             finished = sum(1 for w in self.waiting if w.kind == cb.KIND_FINISHED)
@@ -529,6 +562,11 @@ class ClaudeBuddy(QObject):
 
     def version_line(self) -> str:
         return cb.version_text(self.update_status, self.update_checked_ms)
+
+    def read_lines(self) -> list:
+        """[(None or the other computer's label, why)]: where chats waiting on you may be missing,
+        because Claude Buddy cannot read them (cb.read_problem)."""
+        return ([(None, self.read_problem)] if self.read_problem else []) + list(self.remote_read)
 
 
 def add_version_line(menu, buddy):
@@ -645,10 +683,11 @@ def _age(r, size: float = 8) -> QLabel:
     return lab
 
 
-def head_html(waiting, paused: bool = False, extra: str = "") -> tuple:
+def head_html(waiting, paused: bool = False, extra: str = "", *, blind: bool = False) -> tuple:
     """(rich text, plain text) of the list's header: the counts, each number in its dot's
     colour ('2 need you · 1 to review · 📌 1 back · 1 working'), 'nothing waiting' when
-    empty; then 'reminders paused' and `extra` (the client, folded)."""
+    empty ('can't tell what waits' when it cannot read the chats: blind); then 'reminders
+    paused' and `extra` (the client, folded)."""
     sep = f' <span style="color:{SEP_COLOUR}">·</span> '
     rich, plain = [], []
     for n, words, kind in cb.head_counts(waiting):
@@ -658,7 +697,8 @@ def head_html(waiting, paused: bool = False, extra: str = "") -> tuple:
         rich.append(f"{pre}{num} {words}")
         plain.append(f"{pre}{n} {words}")
     if not rich:
-        rich, plain = ["nothing waiting"], ["nothing waiting"]
+        empty = "can't tell what waits" if blind else "nothing waiting"
+        rich, plain = [empty], [empty]
     if paused:
         rich.append('<span style="color:#a8a8a8">reminders paused</span>')
         plain.append("reminders paused")
@@ -764,6 +804,20 @@ def _focus_line(buddy, width: int, size: float = 8.5) -> QWidget:
     ll.addWidget(_elided(_label("", name="more", size=size),
                          f"{n} on the go, more than {buddy.settings.focus_limit} · pin “{title}”?", width - 30), 1)
     line.clicked.connect(lambda: ask_pin(buddy, sid))
+    return line
+
+
+def _read_line(who: str | None, text: str, width: int, size: float = 8) -> QWidget:
+    """'⚠ Claude's chat files changed: Claude Buddy can't read them' (cb.read_problem), here or on
+    another computer ('⚠ Cloud PC: ...'): why chats waiting on you may be missing from the list."""
+    line = QFrame()
+    line.setToolTip(cb.READ_HINT)
+    ll = QHBoxLayout(line)
+    ll.setContentsMargins(8, 2, 8, 2)
+    lab = _label("⚠ " + (f"{who}: " if who else "") + text, colour=WARN_COLOUR, size=size)
+    lab.setWordWrap(True)
+    lab.setFixedWidth(width)
+    ll.addWidget(lab, 1)
     return line
 
 
@@ -1133,6 +1187,7 @@ class ClaudePanel(QWidget):
         self._drag_at = 0.0                      # ... and when (time.monotonic)
         self.desk_line = None                   # the line that opens the Desk, for tests
         self.focus_line = None                   # "7 on the go, more than 6", for tests
+        self.warn_lines: list = []               # "⚠ Claude's chat files changed: ...", for tests
         self._stale = False                      # a poll came in during that press
         buddy.panel = self
         self.dock = DockManager(self) if os.name == "nt" else None   # the Mac's docked form: its menu bar
@@ -1144,7 +1199,7 @@ class ClaudePanel(QWidget):
         nor while the user has hidden it."""
         b = self.buddy
         return bool(b.settings.panel and not self.list_hidden and self.mode != "docked" and b.holds_lock()
-                    and (b.waiting or b.later or b.quiet or b.current or b.remote_current))
+                    and (b.waiting or b.later or b.quiet or b.current or b.remote_current or b.read_lines()))
 
     def set_hidden(self, on: bool):
         """Hide the list (and the docked strips) until shown again from the tray or menu bar
@@ -1433,24 +1488,30 @@ class ClaudePanel(QWidget):
         tip = ("Click to show the list" if self.collapsed else "Click to fold into one line") + \
               ("\nPosition locked: right-click to unlock" if self.locked else
                "\nDrag to move it · right-click for options")
+        problems = b.read_lines()
+        if problems:
+            tip += "".join("\n⚠ " + (f"{who}: " if who else "") + text for who, text in problems)
         head = _Handle(self, tip)
         hl = QHBoxLayout(head)
         hl.setContentsMargins(8, 4, 8, 4)
         kinds = {x.kind for x in cb.actionable(b.waiting)}
         hl.addWidget(_dot(next((k for k in HEAD_KINDS if k in kinds), cb.KIND_FINISHED)))
         rich, self.head_text = head_html(b.waiting, b.paused(),     # the pill keeps the client in view too
-                                         cb.current_text(b.current) if self.collapsed and b.current else "")
+                                         cb.current_text(b.current) if self.collapsed and b.current else "",
+                                         blind=bool(b.read_problem))
         head_label = _label("", bold=True)
         head_label.setTextFormat(Qt.RichText)
         head_label.setText(rich)
         hl.addWidget(head_label, 1)
         if b.here:                                   # which computer this list is on; click: its colour
             hl.addWidget(_color_button(self, b.here, b.colors.get(b.here) or cb.computer_color(b.here)))
+        if problems:                                 # also in the folded pill
+            hl.addWidget(_label("⚠", colour=WARN_COLOUR, size=9))
         hl.addWidget(_label("▲" if self.collapsed else "▼", name="chevron", size=8))
         head.clicked.connect(self.toggle)
         lay.addWidget(head)
         self.head = head
-        self.rows, self.done_buttons, self.tags, self.client_lines = [], [], [], []
+        self.rows, self.done_buttons, self.tags, self.client_lines, self.warn_lines = [], [], [], [], []
         if self.collapsed:
             return w
         w.setFixedWidth(PANEL_W)
@@ -1461,6 +1522,10 @@ class ClaudePanel(QWidget):
             lab.setContentsMargins(10, 0, 8, 2)
             lay.addWidget(lab)
             self.client_lines.append(lab)
+        for who, text in problems:                   # chats it cannot read, here or on the other computer
+            line = _read_line(who, text, PANEL_W - 30)
+            lay.addWidget(line)
+            self.warn_lines.append(line)
         rows, more = cb.panel_rows(b.waiting, now, stale_after_h=b.settings.toast_max_age_h,
                                    limit=self._max_rows(), here=b.here, colors=b.colors)
         self._add_rows(lay, rows, text_w)

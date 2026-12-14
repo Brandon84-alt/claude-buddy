@@ -160,6 +160,7 @@ class SessionMeta:
     cli_id: str | None = None    # cliSessionId: its transcript, <claude dir>/projects/*/<cli_id>.jsonl
     notes: tuple = ()            # ((chat id, ms), ...): reports its side chats sent it, delivered or queued
     doing: str | None = None     # while running: what it is doing (ACTIVITIES key), from its transcript
+    status: str | None = None    # postTurnSummary's status_category as written (read_stats: a format change)
 
 
 def parse_session(data) -> SessionMeta | None:
@@ -182,12 +183,15 @@ def parse_session(data) -> SessionMeta | None:
                   for key in ("sideSessionNotes", "queuedSideSessionNotes")
                   for n in (data.get(key) if isinstance(data.get(key), list) else [])
                   if isinstance(n, dict) and isinstance(n.get("sessionId"), str) and _int(n.get("at")) is not None)
+    summary = data.get("postTurnSummary")
+    status = summary.get("status_category") if isinstance(summary, dict) else None
     return SessionMeta(sid, archived, focused, None if archived else _waiting(sid, data), title,
                        parent if isinstance(parent, str) and parent.startswith("local_") else None,
                        _int(data.get("lastActivityAt")) or 0, _int(data.get("latestUserFrameAt")) or 0,
                        _int(data.get("createdAt")) or 0, not archived and _running(data), sent,
                        data.get("cwd") if isinstance(data.get("cwd"), str) else None,
-                       data.get("cliSessionId") if isinstance(data.get("cliSessionId"), str) else None, notes)
+                       data.get("cliSessionId") if isinstance(data.get("cliSessionId"), str) else None, notes,
+                       status=status if isinstance(status, str) else None)
 
 
 def _running(data: dict) -> bool:
@@ -546,6 +550,7 @@ class SessionScanner:
         self.max_age_ms = int(max_age_days * 24 * H)
         self._files: dict = {}
         self.all: list = []                    # every session, archived and older ones too (chat trees)
+        self.stats: dict = read_stats([], 0)   # how the files read (read_problem), after each scan
 
     def scan(self, now_ms: int) -> list:
         """SessionMeta of every unarchived session active within max_age_days, once each
@@ -574,8 +579,133 @@ class SessionScanner:
             pass
         self._files = seen
         self.all = newest_per_id(seen.values(), lambda m: m.desktop_id)
+        self.stats = read_stats(seen.values(), now_ms)
         recent = [v for v in seen.values() if now_ms - v[0] * 1000 <= self.max_age_ms]
         return [m for m in newest_per_id(recent, lambda m: m.desktop_id) if not m.archived]
+
+
+# --------------------------------------------------------------------------- #
+# Can it still read Claude's chats? (the session files are not a public interface)
+# --------------------------------------------------------------------------- #
+READ_WINDOW_MS = 7 * 24 * H     # read_stats looks at the session files changed in this window
+READ_ENDED_MS = 15 * MIN        # a turn this quiet, Claude writing last: it ended, so it has its status
+READ_MIN_ENDED = 3              # this many such chats, none with a status: the status moved
+READ_MIN_UNSEEN = 2             # Code-tab transcripts with no session file: the folder moved
+READ_UNSEEN_MS = 2 * H          # ... active in this window
+READ_POLLS = 3                  # a problem counts once seen this many polls in a row (a file caught mid-write)
+READ_LOOK_MS = 10 * MIN         # the transcripts are looked at this often at most
+READ_UNREADABLE = "Claude's chat files changed: Claude Buddy can't read them"
+READ_NO_STATUS = "Claude's chats no longer say which ones wait on you"
+READ_UNKNOWN = "Claude gives a chat a state Claude Buddy doesn't know ({})"
+READ_NOT_FOUND = "Claude Buddy can't find the chats Claude is working in"
+READ_HINT = ("Most likely a Claude app update changed its files. Chats waiting on you may be missing "
+             "until Claude Buddy is updated. Run it with --check for details.")
+
+
+def read_stats(entries, now_ms: int) -> dict:
+    """How the session files read, from (mtime in s, SessionMeta or None) pairs: "files" in all,
+    "recent" of them changed in READ_WINDOW_MS, "readable" of those, "ended" chats among those
+    whose turn ended over READ_ENDED_MS ago (Claude wrote last), "with_status" of those with an
+    end-of-turn status, and "unknown": the statuses it does not know (STATUS_KINDS)."""
+    s = {"files": 0, "recent": 0, "readable": 0, "ended": 0, "with_status": 0, "unknown": []}
+    for mtime, meta in entries:
+        s["files"] += 1
+        if now_ms - mtime * 1000 > READ_WINDOW_MS:
+            continue
+        s["recent"] += 1
+        if meta is None:
+            continue
+        s["readable"] += 1
+        if meta.archived:
+            continue
+        if meta.status is not None and meta.status not in STATUS_KINDS and meta.status not in s["unknown"]:
+            s["unknown"].append(meta.status)
+        if meta.activity_ms > meta.turn_start_ms and now_ms - meta.activity_ms > READ_ENDED_MS:
+            s["ended"] += 1
+            s["with_status"] += meta.status is not None
+    return s
+
+
+def read_problem(stats: dict, unseen: int = 0) -> str | None:
+    """Why Claude Buddy may be missing chats that wait on you, in one line, or None. From
+    read_stats, and `unseen`: the Code-tab chats Claude works in that have no session file
+    Claude Buddy reads (unseen_desktop_chats). Each one is what a Claude app update that
+    changes the files looks like: they no longer read, the end-of-turn status moved or got
+    new values, or the folder moved."""
+    if stats["recent"] and not stats["readable"]:
+        return READ_UNREADABLE
+    if stats["ended"] >= READ_MIN_ENDED and not stats["with_status"]:
+        return READ_NO_STATUS
+    if stats["unknown"]:
+        names = [u if re.fullmatch(r"[A-Za-z_]{1,32}", u) else "?" for u in stats["unknown"][:3]]
+        return READ_UNKNOWN.format(", ".join(f"“{n}”" for n in names))
+    if unseen >= READ_MIN_UNSEEN:
+        return READ_NOT_FOUND
+    return None
+
+
+def _desktop_transcript(head: bytes) -> bool:
+    """The first lines of a transcript say the Claude app wrote it (a Code-tab chat), not
+    Claude Code in a terminal or a script."""
+    for line in head.split(b"\n"):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and d.get("entrypoint"):
+            return d["entrypoint"] == "claude-desktop"
+    return False
+
+
+def unseen_desktop_chats(known, now_ms: int, *, dirs=None, within_ms: int = READ_UNSEEN_MS,
+                         head: int = 16384) -> int:
+    """How many Code-tab chats the Claude app worked in during the last `within_ms` (their
+    transcripts, <dir>/<project>/<cli id>.jsonl) have no session file Claude Buddy read
+    (`known`: their cli ids). Reads the first `head` bytes of those only. Never raises."""
+    n = 0
+    for d in dirs if dirs is not None else transcript_dirs():
+        try:
+            projects = [e.path for e in os.scandir(d) if e.is_dir()]
+        except OSError:
+            continue
+        for project in projects:
+            try:
+                files = [e for e in os.scandir(project) if e.name.endswith(".jsonl")
+                         and e.name[:-6] not in known and now_ms - e.stat().st_mtime * 1000 <= within_ms]
+                for e in files:
+                    with open(e.path, "rb") as f:
+                        n += _desktop_transcript(f.read(head))
+            except OSError:
+                continue
+    return n
+
+
+class ReadCheck:
+    """read_problem, steady: a problem counts once seen READ_POLLS polls in a row (a file
+    caught mid-write is not one), and the transcripts (unseen_desktop_chats) are looked at
+    every READ_LOOK_MS at most, counting only when two looks in a row agree. A fix shows at
+    the next poll."""
+
+    def __init__(self, *, dirs=None, polls: int = READ_POLLS, every_ms: int = READ_LOOK_MS):
+        self.dirs, self.polls, self.every_ms = dirs, polls, every_ms
+        self.problem: str | None = None
+        self._last, self._count = None, 0
+        self._looked, self._unseen, self._before = None, 0, 0
+
+    def update(self, scanner, now_ms: int) -> str | None:
+        try:
+            if self._looked is None or now_ms - self._looked >= self.every_ms:
+                self._looked = now_ms
+                n = unseen_desktop_chats({m.cli_id for m in scanner.all if m.cli_id}, now_ms, dirs=self.dirs)
+                self._unseen, self._before = min(n, self._before), n
+            found = read_problem(scanner.stats, self._unseen)
+        except Exception:
+            found = None
+        self._count = self._count + 1 if found == self._last else 1
+        self._last = found
+        if found is None or self._count >= self.polls:
+            self.problem = found
+        return self.problem
 
 
 def newest_per_id(items, key) -> list:
@@ -1066,6 +1196,21 @@ def remote_current(folder: str, machine: str, now_ms: int, *, stale_ms: int = SY
         what = status.capitalize() if status != "active" else (_text(cur.get("client")) or "No client")
         label = raw.get("label") if isinstance(raw.get("label"), str) and raw.get("label") else p.stem
         out.append((label, f"{what} · {age_text(now_ms - seen)} ago"))
+    return sorted(out)
+
+
+def remote_read_problems(folder: str, machine: str, now_ms: int, *, stale_ms: int = SYNC_STALE_MS) -> list:
+    """[(label, read_problem text)] of the other computers that cannot read their Claude
+    chats (their status "read"), leaving out a computer that is off. Never raises."""
+    out = []
+    for p, raw in _other_files(folder, machine):
+        updated, status = _int(raw.get("updated_ms")), raw.get("status")
+        if updated is None or now_ms - updated > stale_ms or not isinstance(status, dict):
+            continue
+        text = _text(status.get("read"))
+        if text:
+            label = raw.get("label") if isinstance(raw.get("label"), str) and raw.get("label") else p.stem
+            out.append((label, text[:120]))
     return sorted(out)
 
 

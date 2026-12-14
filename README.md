@@ -127,6 +127,8 @@ It comes and goes with the Claude app: nothing on screen while Claude is closed.
 - **Pop-ups**: the first one 5 minutes after a chat starts waiting, then every 20 minutes,
   4 at most per turn. They stop while you are looking at that chat.
 - **A tray icon** (macOS: a menu-bar icon) with the same list.
+- **It says when it can no longer read Claude's chats**, for example after a Claude app
+  update, instead of showing an empty list (see "How it works").
 - **Optional: one list across your computers.** For example a Mac and a Windows Cloud PC
   you use from it, through your OneDrive. Each chat then carries the name of the computer it
   runs on, in that computer's colour (Cloud PC green, Mac violet), so you know where to
@@ -146,8 +148,22 @@ its latest turn says Claude is blocked on you or is ready for review.
 A click opens the chat with the app's own link, `claude://code/continue?session=<id>`.
 
 These files are not a public interface of the Claude app. An update of the app can change
-them, and Claude Buddy then shows nothing until it is updated too. Run it with `--check` to
-see what it finds.
+them, and Claude Buddy then misses chats until it is updated too. So it never mistakes that
+for "nothing waiting": when it sees the change, the list shows a red line
+("⚠ Claude's chat files changed: Claude Buddy can't read them"), even with nothing in it, and
+so do the tray icon's tooltip and menu. You also get one pop-up. It looks for four signs:
+
+- the chat files changed this week no longer read;
+- 3 or more chats whose turn ended carry no end-of-turn status;
+- a chat has a status it does not know (the name is in the line);
+- the Claude app worked in 2 or more Code-tab chats in the last 2 hours (their transcripts
+  say so) with no chat file it can find: the folder moved.
+
+A sign counts once seen 3 polls in a row (the folder: two looks 10 minutes apart). It is gone
+from the list at the next poll after a fix. With "One list across your computers", your
+other computers show it too ("⚠ Cloud PC: ..."). Each start and end of a problem is noted in
+`claude_buddy_update.log`. Run it with `--check` to see what it finds: its
+"reading Claude's chats" line gives the counts behind these signs.
 
 ## Install on Windows
 
@@ -261,7 +277,8 @@ folder that both computers sync, and reads the other's.
   computer can choose its own (`"color": "#rrggbb"`); the others then use it too.
 - New versions spread through this folder too (see "Update to a new version").
 - A file older than 15 minutes is ignored: that computer is off or asleep.
-- What the file holds: chat ids, status, times, and the **chat titles and one-line asks**.
+- What the file holds: chat ids, status, times, whether this computer can read its Claude
+  chats, and the **chat titles and one-line asks**.
   Set `"sync_titles": false` to share only the counts. **Never point it at a shared or team
   folder**: titles can name your clients.
 
@@ -436,8 +453,12 @@ python "$env:LOCALAPPDATA\TimeTracker\claude_buddy\claude_buddy_tray.py" --check
 
 - It reads the Claude app's session files and never writes to them.
 - It writes only its own small files in its data folder: settings, list position, chats
-  marked done (ids and times), a lock file, and a log of versions taken and of polls that
-  failed (where in the code, never a title or a message).
+  marked done (ids and times), a lock file, and a log of versions taken, of polls that
+  failed (where in the code, never a title or a message) and of when it could not read
+  Claude's chats (which sign, never a title).
+- To tell whether the Claude app moved its chat folder, it looks at which Code-tab chats
+  have a transcript changed in the last 2 hours (their file names and the first lines of
+  the ones with no chat file, at most every 10 minutes). It keeps none of it.
 - The Claude time log (when a tracker shares a folder) holds ids, times, folder names
   under `Clients\` (and those of `time_log_folders`), ticket numbers (only with
   `time_log_tickets`) and tool kinds: never a title, an ask or a prompt.
