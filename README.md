@@ -2,40 +2,58 @@
 
 A small reminder for the Claude desktop app. When a chat in the **Code** tab is waiting on
 you (Claude asked you something, or finished work for you to review), it shows up in a small
-list in the corner of your screen and you get a pop-up. Chats stop sitting there forgotten
-while you are on a call or another task.
+list that stays on top of your windows, and you get a pop-up. Chats stop sitting there
+forgotten while you are on a call or another task.
 
-Windows and macOS. No admin rights, no network access, and it never changes your chats.
-It comes and goes with the Claude app: nothing on screen while Claude is closed.
+Windows and macOS. No admin rights. It never changes your chats and never sends them
+anywhere. It comes and goes with the Claude app: nothing on screen while Claude is closed.
 
-<img src="docs/panel.png" width="394" alt="The list in the corner of the screen, with made-up chats: two need you, two to review, one finished, and the Desk line at the bottom">
+<img src="docs/panel.png" width="408" alt="The list, with made-up chats: the header says 2 need you, with 2 to review, 1 working and 1 finished under it; the Waiting and Projects tabs; chats that need you in amber, chats to review in blue, one working, one finished in grey, and the Desk line at the bottom">
 
 ## What you get
 
+- **A small list, always on top**, in the top-right corner of the screen to start. Drag it
+  anywhere, or push it against a side of the screen to tuck it away. It shows while there is
+  something to show (a chat waiting on you, a chat on the Desk, the client you are on), and
+  never takes the keyboard from the window you type in.
+- **A pop-up** when a chat has waited a few minutes, and a **tray icon** (macOS: a menu bar
+  icon) with the same list.
 - **Only while the Claude app is open.** It starts with your session and stays out of sight
-  (no icon, no list, no pop-up) until you open Claude. It appears within a few seconds,
-  and disappears when you quit Claude.
-- **A small list, always on top**, in the top-right corner of the screen. It only shows
-  while something waits on you, and never takes the keyboard from the window you type in.
-  - One line per waiting chat, newest first. An orange dot that glows and slowly "breathes"
-    means Claude needs your answer. A blue dot means work is ready for your review.
-  - A chat started from another one (a side chat) shows under it, indented, like in the
-    Claude app's sidebar. The chat it came from shows as a grey line if it is not waiting
-    itself; click it to open it.
+  (no icon, no list, no pop-up) until you open Claude. It appears within a few seconds, and
+  disappears when you quit Claude.
+- **Projects:** every chat of the last 7 days, by the folder or repository it works in.
+- **The Desk:** where the chats you will come back to later wait, so the list stays short.
+- **It fits Claude:** the warm greys of Claude's dark theme by default, or one of three
+  other colour themes.
+- **It says when it can no longer read Claude's chats**, for example after a Claude app
+  update, instead of showing an empty list (see "How it works").
+- **Optional: one list across your computers**, for example a Mac and a Windows Cloud PC you
+  use from it (see "One list across your computers").
+
+### The list
+
+- **The header** says the most urgent count in large text, in its colour ("2 need you" in
+  amber), and the others small and grey under it ("2 to review · 1 working · 1 finished").
+  With nothing waiting it says "Nothing waiting", and "Can't tell what waits" in red when it
+  cannot read Claude's chats. **Click the header** to fold the list into a small pill that
+  keeps only the large line; hover the pill for all the counts, click it to unfold.
+- **A thin edge along its top** tells you what waits from the corner of your eye: amber when
+  a chat needs you, blue when one is to review, red when it cannot read Claude's chats, none
+  when nothing waits. The folded pill has it too.
+- **Two tabs** under the header: **Waiting**, the list below, and **Projects** (see
+  "Projects").
+- **One line per waiting chat**, newest first. An amber dot that glows and slowly breathes
+  means Claude needs your answer. A blue dot means work is ready for your review.
   - Under the title: the one-line ask written by the Claude app. On the right: how long it
     has been waiting since Claude's last message (`12 min`, `15h 05m`, `2 d`); hover the
     chat for the clock time ("Waiting since 14:32").
+  - A chat started from another one (a side chat) shows under it, indented, like in the
+    Claude app's sidebar. The chat it came from shows as a grey line if it is not waiting
+    itself; click it to open it.
   - Greyed out: waiting for more than 12 hours, so there are no more pop-ups for it.
   - Grey dot, at the bottom: a chat that **finished** (nothing asked of you) and that you
     have not opened since. No pop-up, not in the count. It leaves the list when you open the
     chat, or after 24 hours. A chat that finishes while it is on your screen counts as seen.
-  - **Chats that work together.** When a chat's last turn passed its work to another chat
-    (it sent that chat a message, started a side chat, has a side chat still working, or only
-    passed on a side chat's report while that side chat still waits on you, works, or has
-    moved on since), it no longer counts as waiting on you: it shows a dim orange ring and
-    "→ the other chat", with that chat's state ("working now", "needs you there",
-    "finished there"). A click opens the chat the work is in. If that chat passed the work on
-    again later, the list follows it to the end; if the work came back, the first chat keeps it.
   - **Working right now**: every chat whose turn is running shows what it is doing, from the
     moment you start it, as one emoji that slowly fades in and out: 🔨 building or testing,
     ✏️ editing files, 🔎 reading files, 🌐 in the browser, 👥 helpers at work, ⏳ waiting on a
@@ -46,127 +64,155 @@ It comes and goes with the Claude app: nothing on screen while Claude is closed.
     ended on a question in the next-step box, counts as needing you. A chat silent for
     15 minutes stops counting as working, or after 2 hours while it waits on a tool call (a
     build, a helper). `list_working: false` lists them only under a chat that waits on you.
+  - **Chats that work together.** When a chat's last turn passed its work to another chat
+    (it sent that chat a message, started a side chat, has a side chat still working, or only
+    passed on a side chat's report while that side chat still waits on you, works, or has
+    moved on since), it no longer counts as waiting on you: it shows a dim amber ring and
+    "→ the other chat", with that chat's state ("working now", "needs you there",
+    "finished there"). A click opens the chat the work is in. If that chat passed the work on
+    again later, the list follows it to the end; if the work came back, the first chat keeps it.
 - **Read.** A chat ready for your review that you opened after it finished shows a dim blue
   ring and "Read": not counted, no pop-up. Click its ✓ when you are done with it. (A chat that
-  asked you something stays orange until you answer: opening it is not answering.)
-- **Chats from this computer only, or from all your computers** (with "One list across your
-  computers"): right-click the list (or the tray icon), "Chats from". Kept in
-  `claude_buddy.json` as `list_remote`; the Mac starts with all, Windows with this computer.
-- **The list is for what you work on now; the Desk holds the rest.** Click "▤ Desk · 2
-  pinned · 3 gone quiet ▸" at the bottom of the list: the list grows to show them under your
-  chats (pinned first, then gone quiet, dimmed; up to 6, whatever fits above the taskbar).
-  Click it again to fold them; it stays as you left it. Its last line, "open the Desk
-  window", and "Open the Desk" in the tray icon menu (the menu bar icon on the Mac) open
-  the whole Desk in a window of its own. Three parts:
-  - **Pinned for later.** Right-click a chat, "Pin for later…": a note on what's next
-    (optional) and when it comes back (tomorrow morning, Monday morning, in a week, a date
-    of your choice, or no date). The chat and the chats under it leave the list, the count
-    and the pop-ups, whatever they write. On its day (9:00) it comes back to the list with
-    a 📌 and your note, counted and reminded like a chat that needs you, until you open it.
-    A pin with no date stays on the Desk until you bring it back.
-  - **Gone quiet.** A chat that has waited on you for more than 3 days without a move
-    (`quiet_after_days`) moves from the list to the Desk by itself; one with nothing for
-    you (finished, a review you already read, work passed on) after 2 hours
-    (`idle_quiet_after_h`). "To list" brings it back; "Pin" pins it; ✓ marks it done.
-  - **Done this week.** The chats you marked ✓, with an Undo each.
-  Your other computers follow (pins, notes and dates included; with `sync_titles: false`
-  the titles and notes stay on the computer that wrote them).
-- **Projects.** Under the list's header, two tabs: **Waiting** (the list as above) and
-  **Projects**: every chat of this computer from the last 7 days, by project. A row of chips
-  on top: "All", then one per project, the newest first, with how many of its chats are for
-  you in its dot's colour ("Contoso 2"). "All" shows one line per project, with its counts
-  (orange: needs you, blue: to review) and when it was last active; click one, or its chip,
-  to see its chats, one line each: its dot, its title, how long ago. Chats with nothing for
-  you are grey. Click a chat to open it. "Projects" in the tray icon menu (the menu bar icon
-  on the Mac) opens the list on that tab, even with nothing waiting. A chat's project is the
-  git repository it runs in (a worktree counts as its repository); else the folder it works
-  in, right under the folder it was started in (a chat started in `Clients` that edits files
-  in `Clients/Contoso/` is in "Contoso"); else the project of the chat it came from; else the
-  folder it was started in.
-- **Focus limit.** More than 6 chat trees in the list (`focus_limit`) and a line under them
-  offers to pin the quietest one: "7 on the go, more than 6 · pin “...”?".
-- **One row per thing to do.** A chat that only passed its work to a chat in the list has
-  no row of its own: it joins a grey line above that chat ("Website redesign › Image
-  cleanup"), and leaves with it when you ✓, pin it, or it goes quiet. A computer's colour bar
-  lights up only on a chat tree that has something for you; otherwise it is dim grey.
+  asked you something stays amber until you answer: opening it is not answering.)
 - **What's new stands out.** For its first 15 minutes, a chat's waiting time sits in a small
   tag in its dot's colour (amber: needs you or back from the Desk; blue: to review). Then it
-  turns light grey, and dim after 2 hours. The header says the most urgent count in large
-  text, in its colour ("2 need you"), and the others small and grey under it ("1 to review ·
-  1 working · 1 finished"). Folded, the list keeps only the large line.
-- **It stands out from Claude.** The list uses the warm greys of Claude's dark theme, a step
-  lighter than Claude's window, with a soft shadow. A thin edge along its top says what waits
-  from the corner of your eye: amber when a chat needs you, blue when one is to review, none
-  when nothing does. Amber and blue stay easy to tell apart with red-green colour blindness,
-  and every state also has its own shape or words (a glowing dot, a ring, 📌, ⚠).
-- **It catches your eye.** When a chat starts waiting for you, the dot before the header's
-  large count grows and sends out a ring, 3 times (about 3 seconds); while a chat needs you,
-  it then breathes slowly. The list itself stays still. Claude Buddy learns how many chats
-  usually wait for you (an average of about the last working day, kept on this computer):
-  when at least 3 wait and more than usual, a light also sweeps the top bar, 3 times, then
-  once every 8 seconds while it stays so. Not while reminders are paused.
-- **Colours.** Right-click the list, then Colours: Claude dark (the default), Claude orange
-  (needs you in Claude's own orange; harder to tell apart with red-green colour blindness),
-  Light, or Midnight (near black, more contrast). Each computer keeps its own choice.
+  turns light grey, and dim after 2 hours.
+- **One row per thing to do.** A chat that only passed its work to a chat in the list has
+  no row of its own: it joins a grey line above that chat ("Website redesign › Image
+  cleanup"), and leaves with it when you ✓, pin it, or it goes quiet.
+- **Focus limit.** More than 6 chat trees in the list (`focus_limit`) and a line under them
+  offers to pin the quietest one: "7 on the go, more than 6 · pin “...”?".
 - **Click a chat** to open it in Claude.
 - **Click the ✓** when you are finished with a chat and don't want to answer it. It leaves
   the list, the count and the pop-ups. It comes back only if Claude writes something new in
   that chat. To undo, right-click the list, or open the tray icon menu, then pick
   "Bring back N chats marked done".
-- **Click the header** to fold the list into one line. **Drag the header** to move the list
-  to any screen. It stays where you drop it, also after a restart. **Push it against the
-  left or right side of the screen** and it tucks away there: only a small tab stays on the
-  edge, with a dot and the count in the colour of what waits ("● 2" in amber). Rest the
-  pointer on the tab and the list comes out; move away and it tucks back. Drag it well away
-  from the side and it floats again.
-- **Hide the list** (right-click the list, or the tray icon menu): the list, or the docked
-  strips, leave the screen until you pick "Show the list again" in the tray icon menu (the
-  menu bar icon on the Mac), also after a restart. The icon, its count and the pop-ups carry
-  on; pause those separately if you want quiet.
-- **Right-click** for "Done", "Bring back", "Lock position", "Back to the top-right corner",
-  "List style", "Hide the list", and "Pause reminders for 1 hour".
+- **Right-click a chat** for "Pin for later…", "Done", and "Open the Desk". **Right-click
+  the list** for "Open the Desk", "Projects", "Bring back", "Lock position", "Back to the
+  top-right corner", "Colours", "List style", "Hide the list", and "Pause reminders for
+  1 hour" (with one list across your computers, "Chats from" too).
 - **Which version?** The last line of every right-click menu (the list, the docked strip,
   the tray or menu bar icon): "Claude Buddy 1.18.0 · up to date (checked 18:35)", or what
   stopped the last update check. Also at the bottom of the Desk.
+
+### When a chat waits
+
+- **It catches your eye.** When a chat starts waiting for you, the dot before the header's
+  large count grows and sends out a ring, 3 times (about 3 seconds); while a chat needs you,
+  it then breathes slowly. The list itself stays still. Claude Buddy learns how many chats
+  usually wait for you (an average of about the last working day, kept on this computer):
+  when at least 3 wait and more than usual, a light also sweeps the top edge, 3 times, then
+  once every 8 seconds while it stays so.
+- **Pop-ups**: the first one 5 minutes after a chat starts waiting, then every 20 minutes,
+  4 at most per turn. They stop while you are looking at that chat.
+- **Pause reminders for 1 hour** (right-click the list, or the tray icon menu): no pop-up, no
+  pulse, no sweep until it ends or you pick "Resume reminders".
+
+### Where it sits
+
+- **Drag the header** to move the list to any screen. It stays where you drop it, also after
+  a restart. "Lock position" keeps it from moving; "Back to the top-right corner" puts it
+  back.
+- **Push it against the left or right side of the screen** and it tucks away there: only a
+  small tab stays on the edge, with a dot and the header's count in the colour of what waits
+  ("● 2" in amber). Rest the pointer on the tab and the list comes out; move away and it
+  tucks back. Drag it well away from the side and it floats again.
 - **List style** (right-click, or the tray icon menu):
   - **Floating list**: the movable list above.
   - **Hidden on the edge**: the list tucks away and leaves a small tab on the edge of the
     screen it sits on (right or left), level with its top, so it never gets in the way. The
     tab shows a dot and the header's count, amber when a chat needs you, blue for a review,
-    a grey dot otherwise, and it pulses with the list. Pushing the list against the side of
-    the screen picks this style too. Rest the pointer on it for a moment and the list fades
-    in, against that edge; move away and it tucks away again a second later (not while one
-    of its menus is open). Clicks go through the tab to the window under it, and a pointer passing over it with a button down (dragging
-    a scrollbar) does not bring the list out. Pop-ups and the tray icon carry on as usual.
-    Drag the list's header to move it to the other side or to another height; drag it well
-    away from the side and it floats again. (Before
-    1.18.0 this was the see-through "Ghost list", now replaced.)
+    a grey dot otherwise; its dot pulses like the header's. Pushing the list against the
+    side of the screen picks this style too. Rest the pointer on the tab for a moment and
+    the list fades in, against that edge; move away and it tucks away again a second later
+    (not while one of its menus is open). Clicks go through the tab to the window under it,
+    and a pointer passing over it with a button down (dragging a scrollbar) does not bring
+    the list out. Pop-ups and the tray icon carry on as usual. Drag the list's header to
+    move it to the other side or to another height; drag it well away from the side and it
+    floats again. (Before 1.18.0 this was the see-through "Ghost list", now replaced.)
   - **Docked strip** (Windows): a strip on the edge of the screen that maximized windows stop
     at, like the taskbar. On the right for a landscape screen, on top for a portrait one;
     right-click the strip, "This screen's strip", to put it on another edge or turn it off
     per screen. On a side it lists the chats; on top or at the bottom, one line of chips. It
     hides while a video or another app is full screen. On the Mac, the menu bar icon plays
     that role (macOS does not let an app reserve screen space).
-  - On the Mac, the list shows on every desktop and over full-screen apps (the Windows App
-    included).
+- On the Mac, the list shows on every desktop and over full-screen apps (the Windows App
+  included).
+- **Hide the list** (right-click the list, or the tray icon menu): the list, or the docked
+  strips, leave the screen until you pick "Show the list again" in the tray icon menu (the
+  menu bar icon on the Mac), also after a restart. The icon, its count and the pop-ups carry
+  on; pause those separately if you want quiet.
+
+### Colours
+
+- **It stands out from Claude.** The list uses the warm greys of Claude's dark theme, a step
+  lighter than Claude's window, with a soft shadow, so it never melts into the Claude window
+  behind it.
+- **Easy to read with colour blindness.** Amber (needs you) and blue (to review) stay easy to
+  tell apart with red-green colour blindness, and every state also has its own shape or
+  words: a glowing dot, a ring, 📌, ⚠, and the header's words.
+- **Four themes.** Right-click the list, then Colours: **Claude dark** (the default),
+  **Claude orange** (needs you in Claude's own orange; harder to tell apart with red-green
+  colour blindness), **Light**, or **Midnight** (near black, more contrast). Each computer
+  keeps its own choice.
+
+### Projects
+
+<img src="docs/projects.png" width="408" alt="The Projects tab, with made-up projects: chips for All, Contoso, Northwind, Website and Fabrikam with their counts, then one line per project with its counts and when it was last active">
+
+Under the list's header, the **Projects** tab shows every chat of this computer from the last
+7 days, by project.
+
+- **A row of chips** on top: "All", then one per project, the newest first, with how many of
+  its chats are for you in its dot's colour ("Contoso 1").
+- **"All"** shows one line per project, with its counts (amber: needs you, blue: to review)
+  and when it was last active. Click one, or its chip, to see its chats, one line each: its
+  dot, its title, how long ago. Chats with nothing for you are grey. Click a chat to open it.
+- **"Projects"** in the tray icon menu (the menu bar icon on the Mac) opens the list on that
+  tab, even with nothing waiting.
+- **A chat's project** is the git repository it runs in (a worktree counts as its
+  repository); else the folder it works in, right under the folder it was started in (a chat
+  started in `Clients` that edits files in `Clients/Contoso/` is in "Contoso"); else the
+  project of the chat it came from; else the folder it was started in.
+
+### The Desk
+
+The list is for what you work on now; the Desk holds the rest. Click "▤ Desk · 2 pinned ·
+3 gone quiet ▸" at the bottom of the list: the list grows to show them under your chats
+(pinned first, then gone quiet, dimmed; up to 6, whatever fits above the taskbar). Click it
+again to fold them; it stays as you left it. Its last line, "open the Desk window", and "Open
+the Desk" in the tray icon menu (the menu bar icon on the Mac) open the whole Desk in a window
+of its own. Three parts:
+
+- **Pinned for later.** Right-click a chat, "Pin for later…": a note on what's next
+  (optional) and when it comes back (tomorrow morning, Monday morning, in a week, a date
+  of your choice, or no date). The chat and the chats under it leave the list, the count
+  and the pop-ups, whatever they write. On its day (9:00) it comes back to the list with
+  a 📌 and your note, counted and reminded like a chat that needs you, until you open it.
+  A pin with no date stays on the Desk until you bring it back.
+- **Gone quiet.** A chat that has waited on you for more than 3 days without a move
+  (`quiet_after_days`) moves from the list to the Desk by itself; one with nothing for
+  you (finished, a review you already read, work passed on) after 2 hours
+  (`idle_quiet_after_h`). "To list" brings it back; "Pin" pins it; ✓ marks it done.
+- **Done this week.** The chats you marked ✓, with an Undo each.
+
+With one list across your computers, your other computers follow (pins, notes and dates
+included; with `sync_titles: false` the titles and notes stay on the computer that wrote
+them).
+
+### Your computers and clients
+
+- **Chats from this computer only, or from all your computers** (with "One list across your
+  computers"): right-click the list (or the tray icon), "Chats from". Kept in
+  `claude_buddy.json` as `list_remote`; the Mac starts with all, Windows with this computer.
 - The top chat of each tree has a coloured bar on its left: the colour of the computer it
-  runs on (named in the header). The chats under it have no bar, only their dot.
-  **Click the computer's
-  name in the header** to choose its colour (8 colours, or any other); your other computers
-  use it too.
+  runs on (named in the header). The chats under it have no bar, only their dot. The bar
+  lights up only on a chat tree that has something for you; otherwise it is dim grey.
+  **Click the computer's name in the header** to choose its colour (8 colours, or any
+  other); your other computers use it too.
 - **The client you are on** (when a time tracker shares it, see below): a line under the
   header, "Cloud PC: Contoso · 1h 25m today", one for your other computer ("Mac: Internal
   · 1 min ago"), and a client tag on each chat.
-- **Pop-ups**: the first one 5 minutes after a chat starts waiting, then every 20 minutes,
-  4 at most per turn. They stop while you are looking at that chat.
-- **A tray icon** (macOS: a menu-bar icon) with the same list.
-- **It says when it can no longer read Claude's chats**, for example after a Claude app
-  update, instead of showing an empty list (see "How it works").
-- **Optional: one list across your computers.** For example a Mac and a Windows Cloud PC
-  you use from it, through your OneDrive. Each chat then carries the name of the computer it
-  runs on, in that computer's colour (Cloud PC green, Mac violet), so you know where to
-  answer it. The list's header shows which computer it is on. Updates spread to all your
-  computers by themselves. See below.
 
 ## How it works
 
@@ -200,17 +246,23 @@ other computers show it too ("⚠ Cloud PC: ..."). Each start and end of a probl
 
 ## Install on Windows
 
-You need the Claude desktop app, and Python 3.10 or newer on the PATH
-([python.org](https://www.python.org/downloads/), tick "Add to PATH").
+You need the Claude desktop app, [Git](https://git-scm.com/downloads), and Python 3.10 or
+newer on the PATH ([python.org](https://www.python.org/downloads/), tick "Add to PATH").
 
-1. Download this repository (Code, Download ZIP) and unzip it, or `git clone` it.
-2. In **PowerShell** (normal, not as administrator), from that folder:
+In **PowerShell** (normal, not as administrator):
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\Install-ClaudeBuddy.ps1
-   ```
+```powershell
+git clone https://github.com/Brandon84-alt/claude-buddy.git
+cd claude-buddy
+powershell -ExecutionPolicy Bypass -File .\Install-ClaudeBuddy.ps1 -GitHub
+```
 
-   If it stops on "PyQt5 missing", run the command it prints, then run it again.
+If it stops on "PyQt5 missing", run the command it prints, then run it again.
+
+`-GitHub` makes it update itself when a new version is released (see "Update to a new
+version"); keep the `claude-buddy` folder where it is. Without Git: download this repository
+(Code, Download ZIP), unzip it, and run the same installer command without `-GitHub` from
+that folder; you then update by hand.
 
 It copies the app to `%LOCALAPPDATA%\TimeTracker\claude_buddy\`, adds a "Claude Buddy"
 shortcut to your Startup folder, starts it, and prints what it sees:
@@ -219,8 +271,8 @@ shortcut to your Startup folder, starts it, and prints what it sees:
 - `session folders:` empty: no Code-tab chat on this PC yet.
 - `waiting: 0`: it works. Nothing waits on you, so there is nothing to show yet.
 
-Its tray icon may hide behind the `^` of the taskbar. The list in the corner is the part to
-watch.
+Its tray icon may hide behind the `^` of the taskbar. The list on the screen is the part to
+watch: it appears in the top-right corner as soon as a chat waits on you.
 
 Remove it: `powershell -ExecutionPolicy Bypass -File .\Install-ClaudeBuddy.ps1 -Uninstall`
 
@@ -230,8 +282,12 @@ You need the Claude desktop app and Python 3.9 or newer (`python3`). PyQt5 is in
 Claude Buddy's own virtual environment, nothing system-wide.
 
 ```bash
-bash install-claude-buddy-mac.sh
+git clone https://github.com/Brandon84-alt/claude-buddy.git ~/claude-buddy
+bash ~/claude-buddy/install-claude-buddy-mac.sh --github
 ```
+
+(macOS may ask once to let git use your GitHub sign-in: "Always Allow".) Without git:
+download the ZIP, then `bash install-claude-buddy-mac.sh` from its folder, and update by hand.
 
 It installs into `~/Library/Application Support/TimeTracker/claude_buddy/`, starts at every
 login (LaunchAgent `local.claudebuddy`, started again if it ever crashes), and
@@ -246,18 +302,20 @@ Remove it: `bash install-claude-buddy-mac.sh --uninstall`
 
 ## Update to a new version
 
-**Recommended: install from a git clone with `-GitHub` / `--github`, once.** Each computer
-then updates itself: every 5 minutes it fetches the repository's release tags (`v1.9.0`,
-...) and takes the newest one when it is newer than what it runs. A release tag is set only
-after that version's tests passed on Windows and macOS. It reads the three files straight
-from git (the clone's working copy is never changed), takes them only if they are valid
-Python and their `VERSION` is the tag's, keeps the previous files in `previous`, and
-restarts. Nothing goes through OneDrive, so nothing macOS can refuse.
+**Recommended: install from a git clone with `-GitHub` / `--github`, once** (as in the
+install steps above). Each computer then updates itself: every 5 minutes it fetches the
+repository's release tags (`v1.9.0`, ...) and takes the newest one when it is newer than what
+it runs. A release tag is set only after that version's tests passed on Windows and macOS. It
+reads the three files straight from git (the clone's working copy is never changed), takes
+them only if they are valid Python and their `VERSION` is the tag's, keeps the previous files
+in `previous`, and restarts. Nothing goes through OneDrive, so nothing macOS can refuse.
 
 - Windows (PowerShell): `git clone https://github.com/Brandon84-alt/claude-buddy.git`, then
-  from that folder `powershell -ExecutionPolicy Bypass -File .\Install-ClaudeBuddy.ps1 -Sync -GitHub`
-- macOS: `git clone https://github.com/Brandon84-alt/claude-buddy.git ~/claude-buddy && bash ~/claude-buddy/install-claude-buddy-mac.sh --sync --github`
-  (macOS may ask once to let git use your GitHub sign-in: "Always Allow").
+  from that folder `powershell -ExecutionPolicy Bypass -File .\Install-ClaudeBuddy.ps1 -GitHub`
+  (add `-Sync` if you use "One list across your computers")
+- macOS: `git clone https://github.com/Brandon84-alt/claude-buddy.git ~/claude-buddy && bash ~/claude-buddy/install-claude-buddy-mac.sh --github`
+  (add `--sync` if you use it; macOS may ask once to let git use your GitHub sign-in:
+  "Always Allow").
 
 `--check` prints "auto-update from GitHub (...)": up to date, a newer release ready, or why
 not (for example "GitHub not reached: ..." when git has no GitHub sign-in on that computer).
@@ -313,7 +371,7 @@ folder that both computers sync, and reads the other's.
 - What the file holds: chat ids, status, times, whether this computer can read its Claude
   chats, and the **chat titles and one-line asks**.
   Set `"sync_titles": false` to share only the counts. **Never point it at a shared or team
-  folder**: titles can name your clients.
+  folder**: titles can name your clients. It is for your own computers only.
 
 ## The current client, from a time tracker
 
@@ -458,10 +516,10 @@ macOS `~/Library/Application Support/TimeTracker/data/`), then restart Claude Bu
 - `update_repo`: a git clone of this repository (set by `-GitHub` / `--github`): new
   versions come from its newest release tag instead of the sync folder.
 - `color`: this computer's tag colour, `"#rrggbb"` (empty: by its name).
-- `panel_mode`: `floating` (the movable list), `edge` (hidden behind a line on the screen's
-  edge; `ghost`, the old see-through list, now means `edge`) or `docked` (Windows strip);
-  the list's menu changes it too and remembers the choice. `docked_opacity`: the strip's
-  (0.7 to 1).
+- `panel_mode`: `floating` (the movable list), `edge` (tucked away behind a small tab on the
+  side of the screen; `ghost`, the old see-through list, now means `edge`) or `docked`
+  (Windows strip); the list's menu changes it too and remembers the choice.
+  `docked_opacity`: the strip's (0.7 to 1).
 - `dock_edges`: the strip's edge per screen, `{"\\\\.\\DISPLAY1": "right", "\\\\.\\DISPLAY2": "off"}`
   (`left`, `top`, `right`, `bottom`, `off`); the strip's menu sets it too. By default only
   the main screen gets one.
@@ -476,6 +534,9 @@ macOS `~/Library/Application Support/TimeTracker/data/`), then restart Claude Bu
 - `time_log_tickets`: your ticket numbers' pattern, a regular expression whose whole match
   is the number (`"TICKET-\\d+"` in the JSON for `TICKET-1042`). Empty: no tickets in the log.
 
+The colour theme, the list's place and its style are not in this file: the list's menus
+set them, and each computer keeps its own.
+
 Check what it sees at any time:
 
 ```powershell
@@ -485,10 +546,11 @@ python "$env:LOCALAPPDATA\TimeTracker\claude_buddy\claude_buddy_tray.py" --check
 ## Privacy
 
 - It reads the Claude app's session files and never writes to them.
-- It writes only its own small files in its data folder: settings, list position, chats
-  marked done (ids and times), a lock file, and a log of versions taken, of polls that
-  failed (where in the code, never a title or a message) and of when it could not read
-  Claude's chats (which sign, never a title).
+- It writes only its own small files in its data folder: settings; the list's place, style
+  and colour theme, and how many chats usually wait for you (one number); chats marked done
+  (ids and times) and pinned for later (with your notes); a lock file; and a log of versions
+  taken, of polls that failed (where in the code, never a title or a message) and of when it
+  could not read Claude's chats (which sign, never a title).
 - For the Projects tab, it reads the end of each recent chat's transcript (512 KB, then
   what is added) for the paths its tool calls name, and keeps only the names of the folders
   right under the folder the chat was started in, in memory. Chats in a git repository are
@@ -499,14 +561,18 @@ python "$env:LOCALAPPDATA\TimeTracker\claude_buddy\claude_buddy_tray.py" --check
 - The Claude time log (when a tracker shares a folder) holds ids, times, folder names
   under `Clients\` (and those of `time_log_folders`), ticket numbers (only with
   `time_log_tickets`) and tool kinds: never a title, an ask or a prompt.
-- Chat titles and asks stay in memory. They are written only to the optional sync file.
-- Careful during a screen share: the list shows your chat titles. Fold it or pause it first.
+- Chat titles and asks stay in memory. They are written only to the optional sync file, and
+  a pinned chat's title next to its pin.
+- Careful during a screen share: the list and the pop-ups show your chat titles. Hide the
+  list and pause reminders first (right-click the list).
 
 ## Limits
 
-- Only chats in the Claude app's **Code** tab. Not Cowork, not Claude Code in a terminal,
-  not claude.ai in a browser.
-- It depends on the Claude app's session files, which can change with an app update.
+- Only chats in the Claude app's **Code** tab that run on this computer. Not Cowork, not
+  Claude Code in a terminal, not claude.ai in a browser, and not chats that run in the cloud
+  (started from the Claude phone app or claude.ai): they leave no file on this computer.
+- It depends on the Claude app's session files, which can change with an app update. It
+  tells you when that happens (see "How it works").
 
 ## Inside another app
 
@@ -526,6 +592,7 @@ src/claude_buddy.py        rules: reading sessions, reminders, list rows, done, 
 src/claude_buddy_qt.py     Qt side: polling, pop-ups, menus, the on-screen list
 src/claude_buddy_tray.py   the standalone app (tray or menu-bar icon), and --check
 tests/                     unittest, Qt widgets offscreen
+docs/                      the screenshots, made offscreen with made-up chats
 ```
 
 ```bash
