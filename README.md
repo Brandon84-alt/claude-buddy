@@ -89,9 +89,12 @@ anywhere. It comes and goes with the Claude app: nothing on screen while Claude 
   "Bring back N chats marked done".
 - **Right-click a chat** for "Remind me in 30 min" or "in 1 h" (see "Snooze one chat"),
   "Pin for later…", "Done", and "Open the Desk". **Right-click the list** for "Open the
-  Desk", "Projects", "Bring back", "Lock position", "Back to the top-right corner",
-  "Colours", "List style", "Hide the list", and "Pause reminders for 1 hour" (with one list
-  across your computers, "Chats from" too).
+  Desk", "Projects", "Bring back", "Pause reminders for 1 hour", "Hide the list", "Lock
+  position" and "Settings…".
+- **Settings…** (at the bottom of every right-click menu, and of the tray or menu bar icon's
+  menu) opens a window with this computer's settings in plain words: colours, where the list
+  sits, reminders, which chats the list shows, your computers and the time log. A change is
+  used at once, no restart (see "Settings").
 - **Which version?** The last line of every right-click menu (the list, the docked strip,
   the tray or menu bar icon): "Claude Buddy 1.18.0 · up to date (checked 18:35)", or what
   stopped the last update check. Also at the bottom of the Desk.
@@ -122,15 +125,15 @@ anywhere. It comes and goes with the Claude app: nothing on screen while Claude 
 ### Where it sits
 
 - **Drag the header** to move the list to any screen. It stays where you drop it, also after
-  a restart. "Lock position" keeps it from moving; "Back to the top-right corner" puts it
-  back.
+  a restart. "Lock position" (right-click the list) keeps it from moving. "Back to the
+  top-right corner" (the tray or menu bar icon's menu, or Settings) puts it back.
 - **Push it against the left or right side of the screen** and it tucks away there: only a
   small tab stays on the edge, with a dot and the header's count in the colour of what waits
   ("● 2" in amber). Rest the pointer on the tab and the list comes out; move away and it
   tucks back. Drag it well away from the side and it floats again.
-- **List style** (right-click, or the tray icon menu):
-  - **Floating list**: the movable list above.
-  - **Hidden on the edge**: the list tucks away and leaves a small tab on the edge of the
+- **Where the list sits** (Settings):
+  - **Floating**: the movable list above.
+  - **On the edge**: the list tucks away and leaves a small tab on the edge of the
     screen it sits on (right or left), level with its top, so it never gets in the way. The
     tab shows a dot and the header's count, amber when a chat needs you, blue for a review,
     a grey dot otherwise; its dot pulses like the header's. Pushing the list against the
@@ -141,7 +144,7 @@ anywhere. It comes and goes with the Claude app: nothing on screen while Claude 
     the list out. Pop-ups and the tray icon carry on as usual. Drag the list's header to
     move it to the other side or to another height; drag it well away from the side and it
     floats again. (Before 1.18.0 this was the see-through "Ghost list", now replaced.)
-  - **Docked strip** (Windows): a strip on the edge of the screen that maximized windows stop
+  - **Docked** (Windows): a strip on the edge of the screen that maximized windows stop
     at, like the taskbar. On the right for a landscape screen, on top for a portrait one;
     right-click the strip, "This screen's strip", to put it on another edge or turn it off
     per screen. On a side it lists the chats; on top or at the bottom, one line of chips. It
@@ -162,7 +165,7 @@ anywhere. It comes and goes with the Claude app: nothing on screen while Claude 
 - **Easy to read with colour blindness.** Amber (needs you) and blue (to review) stay easy to
   tell apart with red-green colour blindness, and every state also has its own shape or
   words: a glowing dot, a ring, 📌, ⚠, and the header's words.
-- **Four themes.** Right-click the list, then Colours: **Claude dark** (the default),
+- **Four themes.** In Settings, "Colours": **Claude dark** (the default),
   **Claude orange** (needs you in Claude's own orange; harder to tell apart with red-green
   colour blindness), **Light**, or **Midnight** (near black, more contrast). Each computer
   keeps its own choice.
@@ -214,8 +217,8 @@ them).
 ### Your computers and clients
 
 - **Chats from this computer only, or from all your computers** (with "One list across your
-  computers"): right-click the list (or the tray icon), "Chats from". Kept in
-  `claude_buddy.json` as `list_remote`; the Mac starts with all, Windows with this computer.
+  computers"): in Settings, "List the other computers' chats". Kept in `claude_buddy.json`
+  as `list_remote`; the Mac starts with all, Windows with this computer.
 - The top chat of each tree has a coloured bar on its left: the colour of the computer it
   runs on (named in the header). The chats under it have no bar, only their dot. The bar
   lights up only on a chat tree that has something for you; otherwise it is dim grey.
@@ -465,8 +468,16 @@ and noted once in `claude_buddy_update.log`. `time_log: false` turns it off.
 
 ## Settings (optional)
 
-Create `claude_buddy.json` in the data folder (Windows `%LOCALAPPDATA%\TimeTracker\data\`,
-macOS `~/Library/Application Support/TimeTracker/data/`), then restart Claude Buddy:
+**The Settings window** (right-click the list, or the tray or menu bar icon, then
+"Settings…") covers what most people change: colours, where the list sits, the reminders,
+finished and working chats, when untouched chats move to the Desk, the shared folder and what
+it shares, and the time log's folders and ticket pattern (with a box to try the pattern on a
+ticket number; a pattern that doesn't read is never saved). Each change is written to
+`claude_buddy.json` and used at once. "Open the settings file" opens the file itself.
+
+Every setting, the rarer ones too, is in `claude_buddy.json` in the data folder (Windows
+`%LOCALAPPDATA%\TimeTracker\data\`, macOS `~/Library/Application Support/TimeTracker/data/`).
+After editing the file by hand, restart Claude Buddy:
 
 ```json
 {

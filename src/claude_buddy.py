@@ -2270,6 +2270,25 @@ def ticket_re(pattern: str):
         return None
 
 
+def ticket_test(pattern: str, sample: str = "") -> tuple:
+    """(ok, words) for the Settings window, as the ticket pattern is typed: whether
+    time_log_tickets reads as a pattern, and what it finds in `sample` (an example the user
+    types). Never raises."""
+    if not isinstance(pattern, str) or not pattern.strip():
+        return True, "No pattern: the time log notes no ticket numbers"
+    try:
+        rx = re.compile(pattern.strip())
+    except re.error as e:
+        return False, f"Not a pattern Claude Buddy can read ({e.msg}): no ticket numbers until fixed"
+    sample = (sample or "").strip()
+    if not sample:
+        return True, "Type a ticket number below to try it"
+    found = find_tickets(sample, rx)
+    if not found:
+        return True, f"Finds no ticket number in \"{sample}\""
+    return True, "Finds " + ", ".join(dict.fromkeys(found))
+
+
 def folder_res(names: str) -> tuple:
     """[(name, regex)] for the time_log_folders setting: folder names ("Team handbook; Admin")
     noted whenever a tool call's path goes through one of them. Never raises."""
@@ -2879,22 +2898,29 @@ def load_settings(path=None) -> Settings:
     if not isinstance(raw, dict):
         return s
     for fd in fields(Settings):
-        v = raw.get(fd.name)
-        default = getattr(s, fd.name)
-        if isinstance(default, bool):
-            if isinstance(v, bool):
-                setattr(s, fd.name, v)
-        elif isinstance(default, str):
-            if isinstance(v, str) and fd.name in RAW_SETTINGS:
-                setattr(s, fd.name, v.strip())
-            elif isinstance(v, str):
-                setattr(s, fd.name, os.path.expandvars(os.path.expanduser(v.strip())))
-        elif isinstance(default, dict):
-            if isinstance(v, dict):
-                setattr(s, fd.name, {k: x for k, x in v.items() if isinstance(k, str) and isinstance(x, str)})
-        elif isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
-            setattr(s, fd.name, type(default)(v))
+        v = setting_value(fd.name, raw.get(fd.name))
+        if v is not None:
+            setattr(s, fd.name, v)
     return s
+
+
+def setting_value(key: str, v):
+    """Setting `key` as Claude Buddy uses it, from the value written in claude_buddy.json
+    (paths: ~ and %VAR% expanded); None for an unknown key or a value of the wrong kind."""
+    default = getattr(Settings(), key, None) if key in {fd.name for fd in fields(Settings)} else None
+    if default is None:
+        return None
+    if isinstance(default, bool):
+        return v if isinstance(v, bool) else None
+    if isinstance(default, str):
+        if not isinstance(v, str):
+            return None
+        return v.strip() if key in RAW_SETTINGS else os.path.expandvars(os.path.expanduser(v.strip()))
+    if isinstance(default, dict):
+        return {k: x for k, x in v.items() if isinstance(k, str) and isinstance(x, str)} if isinstance(v, dict) else None
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+        return type(default)(v)
+    return None
 
 
 def save_setting(key: str, value, path=None) -> bool:

@@ -473,6 +473,27 @@ class MiscTest(unittest.TestCase):
             self.assertEqual((s.repeat_every_min, s.poll_s), (20, 15))
             self.assertEqual(cb.load_settings(os.path.join(tmp, "missing.json")), cb.Settings())
 
+    def test_setting_value(self):
+        """What the Settings window writes is checked the way the file is read."""
+        self.assertEqual(cb.setting_value("first_after_min", 10), 10.0)
+        self.assertEqual(cb.setting_value("max_reminders", 3.0), 3)
+        self.assertEqual(cb.setting_value("list_working", False), False)
+        self.assertEqual(cb.setting_value("sync_dir", "~/Shared "), os.path.expanduser("~/Shared"))
+        self.assertEqual(cb.setting_value("time_log_tickets", " TICKET-~\\d+ "), "TICKET-~\\d+")   # not a path
+        for key, v in (("first_after_min", -1), ("first_after_min", True), ("list_working", 1),
+                       ("sync_dir", None), ("nope", 1)):
+            self.assertIsNone(cb.setting_value(key, v), (key, v))
+
+    def test_ticket_test(self):
+        self.assertEqual(cb.ticket_test(""), (True, "No pattern: the time log notes no ticket numbers"))
+        ok, words = cb.ticket_test("TICKET-(\\d+")
+        self.assertFalse(ok)
+        self.assertTrue(words.startswith("Not a pattern Claude Buddy can read"), words)
+        self.assertEqual(cb.ticket_test("TICKET-\\d+"), (True, "Type a ticket number below to try it"))
+        self.assertEqual(cb.ticket_test("TICKET-\\d+", "see TICKET-1042, TICKET-1042 and TICKET-7"),
+                         (True, "Finds TICKET-1042, TICKET-7"))
+        self.assertEqual(cb.ticket_test("TICKET-\\d+", "ticket 1042"), (True, 'Finds no ticket number in "ticket 1042"'))
+
     def test_label_and_toast_text(self):
         self.assertEqual(cb.label(cb.Waiting("l", None, "C:\\Dev\\proj\\", cb.KIND_REVIEW, NOW, None)), "proj")
         self.assertEqual(cb.label(cb.Waiting("l", None, "/Users/sam/site/", cb.KIND_REVIEW, NOW, None)), "site")
@@ -1939,11 +1960,12 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "out['snapped'] = [p.mode, p.anchor['side'], p.tucked, cb.load_panel_state()['mode']]\n"
             "p.drag_start(); p.move(s.left() + (s.width() - p.width()) // 2, 200); p.drag_end(True)\n"
             "out['floats'] = [p.mode, cb.load_panel_state()['mode']]\n"
-            "m = QMenu(); cbq.add_style_menu(m, p)\n"
-            "out['colours'] = [a.text().split(' (')[0] for a in m.actions()[0].menu().actions()]\n"
-            "p.set_theme('light')\n"
+            "b.open_settings(); w = b.settings_window\n"
+            "out['colours'] = [btn.text() for btn in w.themes.values()]\n"
+            "w.themes['light'].click()\n"
             "out['light'] = [cbq.THEME, cbq.DOT_COLOURS[cb.KIND_NEEDS_YOU], '#1f1e1d' in p.styleSheet(),\n"
-            "                cb.load_panel_state()['theme']]\n"
+            "                cb.load_panel_state()['theme'], '#faf9f5' in w.styleSheet(),\n"
+            "                [k for k, btn in w.themes.items() if btn.isChecked()]]\n"
             "p.set_theme('nope')\n"
             "out['unknown'] = [cbq.THEME, cbq.DOT_COLOURS[cb.KIND_NEEDS_YOU]]\n"
             "b.pause(60)\n"
@@ -1962,7 +1984,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "snapped": ["edge", "right", False, "edge"],               # pushed against the side: tucks there
             "floats": ["floating", "floating"],                        # dragged well away: floats again
             "colours": ["Claude dark", "Claude orange", "Light", "Midnight"],
-            "light": ["light", "#b7791f", True, "light"], "unknown": ["claude", "#e9b44c"],
+            "light": ["light", "#b7791f", True, "light", True, ["light"]], "unknown": ["claude", "#e9b44c"],
             "paused": [True, False, False]})                                  # reminders paused: no pulse
 
     def test_panel_shows_why_chats_may_be_missing(self):
@@ -2552,8 +2574,10 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "m = QMenu(); b.fill_menu(m)\n"
             "out = {'lines': [l.text() for l in p.client_lines], 'client_tags': labels(p.rows[0], 'client'),\n"
             "       'lit': dot.graphicsEffect() is not None and dot.pulse.running(), 'panel_ref': b.panel is p,\n"
-            "       'menu_styles': [x.text().split(' (')[0] for a in m.actions() if a.menu() and a.text() == 'List style'\n"
-            "                       for x in a.menu().actions()]}\n"
+            "       'menu': [a.text() for a in m.actions() if a.menu() or a.text() in\n"
+            "                ('Back to the top-right corner', 'Settings…')]}\n"
+            "b.open_settings()\n"
+            "out['places'] = [btn.text() for btn in b.settings_window.modes.values()]\n"
             "where = [QPoint(5, 5)]\n"                     # the pointer: far from the list
             "p._cursor = lambda: where[0]\n"
             "p.set_mode('edge')\n"
@@ -2585,7 +2609,8 @@ class ControllerTest(TempEnv, unittest.TestCase):
         out = json.loads(p.stdout.strip().splitlines()[-1])
         self.assertEqual(out["lines"], ["Here: Contoso · 1h today"])
         self.assertEqual((out["client_tags"], out["lit"], out["panel_ref"]), (["Contoso"], True, True))
-        self.assertEqual(out["menu_styles"][:2], ["Floating list", "Hidden on the edge"])   # no see-through list
+        self.assertEqual(out["menu"], ["Back to the top-right corner", "Settings…"])   # no submenu left
+        self.assertEqual(out["places"][:2], ["Floating", "On the edge"])     # docked: Windows only
         self.assertEqual(out["picked"], ["edge", True, False, "edge", True])   # picked: out until the pointer leaves
         self.assertEqual(out["tucked"], [True, False, True, True, [True, "1"], True, True])   # orange: needs you
         self.assertEqual(out["tucked_after_poll"], [False, True])
@@ -2733,17 +2758,15 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "b.has_lock()\n"
             "p = cbq.ClaudePanel(b)\n"
             "b.tick()\n"
-            "keep = []\n"
-            "def source():\n"
-            "    m = QMenu(); cbq.add_style_menu(m, p); keep.append(m)\n"
-            "    sub = next(a.menu() for a in m.actions() if a.text() == 'Chats from')\n"
-            "    return [(a.text(), a.isChecked()) for a in sub.actions()], sub\n"
+            "b.open_settings()\n"
+            "sw = b.settings_window.fields['list_remote']\n"
+            "source = lambda: [sw.isEnabled(), sw.isChecked()]\n"
             "out = {'only_here': sorted(r.property('desktop_id') for r in p.rows)}\n"
-            "items, sub = source(); out['menu'] = items\n"
-            "sub.actions()[1].trigger(); app.processEvents()\n"
+            "out['menu'] = source()\n"
+            "sw.click(); app.processEvents()\n"
             "out['all'] = sorted(r.property('desktop_id') for r in p.rows)\n"
             "out['saved'] = json.load(open(sys.argv[1], encoding='utf-8'))\n"
-            "out['menu_after'] = source()[0]\n"
+            "out['menu_after'] = source()\n"
             "out['reload'] = cb.load_settings().list_remote\n"
             "b.stop()\n"
             "print(json.dumps(out))\n")
@@ -2753,11 +2776,73 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         out = json.loads(p.stdout.strip().splitlines()[-1])
         self.assertEqual(out["only_here"], [self.sid])                      # this computer only
-        self.assertEqual(out["menu"], [["This computer only (Cloud PC)", True], ["All my computers (Cloud PC + Mac)", False]])
+        self.assertEqual(out["menu"], [True, False])                          # shared folder: the switch works
         self.assertEqual(out["all"], sorted([self.sid, "local_mac1", "local_mac2"]))   # both computers, working too
         self.assertEqual(out["saved"], {"sync_dir": shared, "list_remote": True, "poll_s": 20})   # the rest kept
-        self.assertEqual([c for _t, c in out["menu_after"]], [False, True])
+        self.assertEqual(out["menu_after"], [True, True])
         self.assertTrue(out["reload"])
+
+    def test_settings_window(self):
+        shared = os.path.join(self.tmp, "OneDrive", "Claude Buddy")
+        os.makedirs(shared)
+        script = (
+            "import json, os, sys\n"
+            f"sys.path.insert(0, {_SRC!r})\n"
+            "from PyQt5.QtCore import QObject, pyqtSignal\n"
+            "from PyQt5.QtWidgets import QApplication, QMenu\n"
+            "app = QApplication([])\n"
+            "import claude_buddy as cb, claude_buddy_qt as cbq\n"
+            "cb.claude_in_front = lambda exe=None: False\n"
+            "cb.claude_app_open = lambda **k: True\n"
+            "cb.machine_name = lambda env=None: 'CPC-TEST'\n"
+            "class Tray(QObject):\n"
+            "    messageClicked = pyqtSignal()\n"
+            "    def showMessage(self, *a): pass\n"
+            "    def icon(self): return None\n"
+            "b = cbq.ClaudeBuddy(Tray(), integrated=False)\n"
+            "b.has_lock()\n"
+            "p = cbq.ClaudePanel(b)\n"
+            "b.tick()\n"
+            "m = QMenu(); cbq.add_settings_lines(m, b)\n"
+            "out = {'lines': [a.text() for a in m.actions() if a.text()][:1]}\n"
+            "b.open_settings(); w = b.settings_window\n"
+            "out['shown'] = [w.isVisible(), w.windowTitle()]\n"
+            "w.fields['first_after_min'].setValue(10); w.flush()\n"
+            "out['number'] = [b.settings.first_after_min, b.reminders.settings.first_after_min,\n"
+            "                 cb.load_settings().first_after_min]\n"
+            "computers = lambda: [w.fields[k].isEnabled() for k in ('list_remote', 'remind_remote', 'sync_titles')]\n"
+            "out['alone'] = [computers(), 'color' in w.fields]\n"
+            "w.fields['list_working'].click()\n"
+            "out['switch'] = [b.settings.list_working, cb.load_settings().list_working]\n"
+            "tickets = w.fields['time_log_tickets']\n"
+            "tickets.setText('TICKET-(\\\\d+'); w.flush()\n"
+            "out['bad'] = [w.fields['ticket_said'].objectName(), cb.load_settings().time_log_tickets]\n"
+            "tickets.setText('TICKET-\\\\d+'); w.fields['ticket_sample'].setText('see TICKET-1042'); w.flush()\n"
+            "out['good'] = [w.fields['ticket_said'].text(), cb.load_settings().time_log_tickets]\n"
+            "w.set_folder(sys.argv[1])\n"
+            "out['shared'] = [b.share is not None, b.here, os.path.exists(os.path.join(sys.argv[1], 'CPC-TEST.json')),\n"
+            "                 computers(), 'color' in w.fields]\n"
+            "w.set_folder('')\n"
+            "out['unshared'] = [b.share is None, b.here, cb.load_settings().sync_dir, computers()]\n"
+            "w.close()\n"
+            "out['closed'] = [w.isVisible(), b.settings_window is w]\n"
+            "b.stop()\n"
+            "print(json.dumps(out))\n")
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        p = subprocess.run([sys.executable, "-c", script, shared], capture_output=True, text=True, timeout=120,
+                           env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["lines"], ["Settings…"])
+        self.assertEqual(out["shown"], [True, "Claude Buddy · Settings"])
+        self.assertEqual(out["number"], [10.0, 10.0, 10.0])                 # in use at once, and kept
+        self.assertEqual(out["alone"], [[False, False, False], False])     # no shared folder: nothing to share
+        self.assertEqual(out["switch"], [False, False])
+        self.assertEqual(out["bad"], ["bad", ""])                           # a broken pattern is never saved
+        self.assertEqual(out["good"], ["Finds TICKET-1042", "TICKET-\\d+"])
+        self.assertEqual(out["shared"], [True, "Cloud PC", True, [True, True, True], True])   # no restart
+        self.assertEqual(out["unshared"], [True, None, "", [False, False, False]])
+        self.assertEqual(out["closed"], [False, True])                      # closing only hides it
 
     def test_hide_the_list_and_bring_it_back(self):
         script = (

@@ -33,11 +33,13 @@ import time
 from dataclasses import replace
 
 from PyQt5.QtCore import (QCoreApplication, QDate, QEasingCurve, QLockFile, QObject, QPoint, QPointF,
-                          QPropertyAnimation, QRect, QRectF, Qt, QTimer, pyqtSignal)
-from PyQt5.QtGui import QColor, QCursor, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRegion
-from PyQt5.QtWidgets import (QApplication, QColorDialog, QComboBox, QDateEdit, QDialog, QDialogButtonBox, QFrame,
-                             QGraphicsDropShadowEffect, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLayout,
-                             QLineEdit, QMenu, QScrollArea, QVBoxLayout, QWidget)
+                          QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal)
+from PyQt5.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter,
+                         QPainterPath, QPen, QPixmap, QRegion)
+from PyQt5.QtWidgets import (QAbstractButton, QApplication, QColorDialog, QComboBox, QDateEdit, QDialog,
+                             QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFrame, QGraphicsDropShadowEffect,
+                             QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLayout, QLineEdit, QMenu, QPushButton,
+                             QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 import claude_buddy as cb
 
@@ -175,6 +177,7 @@ class ClaudeBuddy(QObject):
         self.titles: dict = {}                 # {id: title} of those (memory only)
         self._replaced: dict = {}              # {id: what a due pin's row stands in for}
         self.desk = None                       # the Desk window, made on first open
+        self.settings_window = None            # the Settings window, made on first open
         self.done_marks = cb.load_done()
         self.claude_open = None                # unknown until the first poll
         self.current = None                    # Time Tracker's current client here (read_current)
@@ -487,9 +490,35 @@ class ClaudeBuddy(QObject):
     def set_list_remote(self, on: bool):
         """Chats from this computer only, or from all the user's computers in one list
         (sync on); kept in claude_buddy.json. Reminders stay as they were (remind_remote)."""
-        self.settings.list_remote = bool(on)
-        cb.save_setting("list_remote", bool(on))
+        self.change_setting("list_remote", bool(on))
+
+    def change_setting(self, key: str, value) -> bool:
+        """One setting changed in the Settings window: written to claude_buddy.json (the other
+        keys kept as written) and in use at once, no restart. False: not a setting, or a value
+        of the wrong kind (nothing changed)."""
+        v = cb.setting_value(key, value)
+        if v is None:
+            return False
+        if getattr(self.settings, key) == v and key != "sync_dir":
+            cb.save_setting(key, value)
+            return True
+        setattr(self.settings, key, v)               # the reminders read this same Settings
+        cb.save_setting(key, value)
+        if key == "list_max_age_days":
+            self.scanner.max_age_ms = int(v * 24 * cb.H)
+        elif key in ("sync_dir", "sync_titles"):
+            self._share_again()
         self.tick()
+        return True
+
+    def _share_again(self):
+        """The shared folder (or sharing titles) changed: write this computer's status there
+        from now on, in the same colour; None when the folder was emptied."""
+        st, color = self.settings, (self.share.color if self.share else self.settings.color)
+        self.share = (cb.StatusShare(st.sync_dir, self.machine, cb.machine_label(self.machine),
+                                     titles=st.sync_titles, color=color) if st.sync_dir else None)
+        self.here = self.share.label if self.share else None
+        self.colors = {self.here: self.share.color} if self.share else {}
 
     def is_set_aside(self, desktop_id: str) -> bool:
         """This chat (or a chat it was started from) is pinned for later."""
@@ -535,6 +564,12 @@ class ClaudeBuddy(QObject):
         if self.desk is None:
             self.desk = DeskWindow(self)
         self.desk.present()
+
+    def open_settings(self):
+        """The Settings window: this computer's settings in plain words, in use at once."""
+        if self.settings_window is None:
+            self.settings_window = SettingsWindow(self)
+        self.settings_window.present()
 
     def open_projects(self):
         """The list, on its Projects tab: this computer's chats of the last days, by the folder
@@ -630,9 +665,11 @@ class ClaudeBuddy(QObject):
         if self.hidden:
             menu.addSeparator()
             menu.addAction(bring_back_text(len(self.hidden))).triggered.connect(self.bring_back)
-        if self.panel is not None:                   # tucked away (edge) or hidden: from here too
+        if self.panel is not None:                   # tucked away (edge), hidden or lost: from here too
             menu.addSeparator()
-            add_style_menu(menu, self.panel)
+            back = menu.addAction("Back to the top-right corner")
+            back.setEnabled(self.panel.anchor is not None)
+            back.triggered.connect(self.panel.reset_position)
             add_hide_action(menu, self.panel)        # hidden: the only way back
         menu.addSeparator()
         if self.paused():
@@ -640,7 +677,7 @@ class ClaudeBuddy(QObject):
             menu.addAction(f"Reminders paused until {until}: resume now").triggered.connect(self.resume)
         else:
             menu.addAction("Pause reminders for 1 hour").triggered.connect(lambda: self.pause(60))
-        add_version_line(menu, self)
+        add_settings_lines(menu, self)
 
     def version_line(self) -> str:
         return cb.version_text(self.update_status, self.update_checked_ms)
@@ -653,10 +690,16 @@ class ClaudeBuddy(QObject):
 
 def add_version_line(menu, buddy):
     """The version and the last update check, greyed out, at the bottom of a right-click menu."""
-    menu.addSeparator()
     act = menu.addAction(buddy.version_line().replace("&", "&&"))
     act.setEnabled(False)
     return act
+
+
+def add_settings_lines(menu, buddy):
+    """The bottom of every right-click menu: "Settings…", then the version line."""
+    menu.addSeparator()
+    menu.addAction("Settings…").triggered.connect(buddy.open_settings)
+    return add_version_line(menu, buddy)
 
 
 # --------------------------------------------------------------------------- #
@@ -1683,6 +1726,8 @@ class ClaudePanel(QWidget):
         if desk is not None:
             desk.setStyleSheet(DESK_CSS)
             desk.refresh(force=True)
+        if self.buddy.settings_window is not None:
+            self.buddy.settings_window.restyle()
         if self.dock is not None:
             for bar in self.dock.bars.values():
                 bar.setStyleSheet(PANEL_CSS + DOCK_CSS)
@@ -1732,21 +1777,16 @@ class ClaudePanel(QWidget):
             menu.addAction(wake_text(len(self.buddy.snoozed))).triggered.connect(lambda: self.buddy.wake())
         if not menu.isEmpty():
             menu.addSeparator()
-        lock = menu.addAction("Lock position")
-        lock.setCheckable(True)
-        lock.setChecked(self.locked)
-        lock.toggled.connect(self.set_locked)
-        back = menu.addAction("Back to the top-right corner")
-        back.setEnabled(self.anchor is not None)
-        back.triggered.connect(self.reset_position)
-        add_style_menu(menu, self)
-        add_hide_action(menu, self)
-        menu.addSeparator()
         if self.buddy.paused():
             menu.addAction("Resume reminders").triggered.connect(self.buddy.resume)
         else:
             menu.addAction("Pause reminders for 1 hour").triggered.connect(lambda: self.buddy.pause(60))
-        add_version_line(menu, self.buddy)
+        add_hide_action(menu, self)
+        lock = menu.addAction("Lock position")
+        lock.setCheckable(True)
+        lock.setChecked(self.locked)
+        lock.toggled.connect(self.set_locked)
+        add_settings_lines(menu, self.buddy)     # colours, list style, chats from: in Settings
         menu.exec_(ev.globalPos())
 
     def paintEvent(self, ev):
@@ -2212,39 +2252,6 @@ class ClaudePanel(QWidget):
                                      margin=PANEL_MARGIN - SHADOW, top=PANEL_TOP - SHADOW))
 
 
-def add_style_menu(menu, panel):
-    """A "List style" submenu: floating, edge, docked (Windows), the current one checked;
-    with sync on, a "Chats from" submenu too: this computer only, or all the user's
-    computers in one list."""
-    colours = menu.addMenu("Colours")
-    for key, (text, _t) in THEMES.items():
-        act = colours.addAction(text)
-        act.setCheckable(True)
-        act.setChecked(panel.theme == key)
-        act.triggered.connect(lambda _=False, k=key: panel.set_theme(k))
-    sub = menu.addMenu("List style")
-    styles = [("floating", "Floating list (movable)"),
-              ("edge", "Hidden on the edge (a small tab; rest the pointer on it to show the list)")]
-    if os.name == "nt":
-        styles.append(("docked", "Docked strip (windows stop at its edge)"))
-    for mode, text in styles:
-        act = sub.addAction(text)
-        act.setCheckable(True)
-        act.setChecked(panel.mode == mode)
-        act.triggered.connect(lambda _=False, m=mode: panel.set_mode(m))
-    b = panel.buddy
-    if b.share is not None:
-        source = menu.addMenu("Chats from")
-        others = sorted(label for label in b.colors if label != b.here)
-        for on, text in ((False, f"This computer only ({b.here})"),
-                         (True, "All my computers" + (f" ({' + '.join([b.here] + others)})" if others else ""))):
-            act = source.addAction(text)
-            act.setCheckable(True)
-            act.setChecked(b.settings.list_remote == on)
-            act.triggered.connect(lambda _=False, v=on: b.set_list_remote(v))
-    return sub
-
-
 def add_hide_action(menu, panel):
     """"Hide the list" (the strips, docked), or "Show the list again" while it is hidden."""
     what = "strips" if panel.mode == "docked" else "list"
@@ -2541,7 +2548,403 @@ DOCK_CHIP_W = 170              # one chat in a top or bottom strip
 
 
 # --------------------------------------------------------------------------- #
-# Colour themes, picked per computer in the list's right-click menu ("Colours")
+# Settings: claude_buddy.json in a window, every change in use at once
+# --------------------------------------------------------------------------- #
+SETTINGS_CSS_T = Template("""
+QWidget#settings { background: $desk_bg; }
+QScrollArea, QWidget#setbody { border: none; background: transparent; }
+QLabel { color: $text; background: transparent; }
+QLabel#hint { color: $text3; }
+QLabel#section { color: $text2; }
+QLabel#bad { color: $warn; }
+QFrame#group { background: $desk_row; border-radius: 8px; }
+QFrame#rule { background: $hairline; border: none; }
+QSpinBox, QDoubleSpinBox, QLineEdit { background: $surface; color: $text; border: 1px solid $border;
+    border-radius: 5px; padding: 2px 6px; selection-background-color: $chip_on; selection-color: $text; }
+QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus { border-color: $chip_on_border; }
+QSpinBox:disabled, QDoubleSpinBox:disabled, QLineEdit:disabled { color: $idle; }
+QPushButton { background: $chip; color: $text2; border: 1px solid $border; border-radius: 5px; padding: 3px 9px; }
+QPushButton:hover { background: $chip_hover; color: $text; }
+QPushButton:checked { background: $chip_on; color: $text; border-color: $chip_on_border; }
+QPushButton:disabled { color: $idle; }
+""")
+SETTINGS_W = 520                # wider when its widest line needs it (fit)
+THEME_NAMES = {"claude": "Claude dark", "orange": "Claude orange", "light": "Light", "midnight": "Midnight"}
+MODE_NAMES = (("floating", "Floating"), ("edge", "On the edge"), ("docked", "Docked"))
+# (setting, label, hint, smallest, largest, unit) for the number boxes
+NUMBERS = {
+    "first_after_min": ("First pop-up after", "Once a chat waits on you", 1, 240, "min"),
+    "repeat_every_min": ("Then again every", "", 1, 480, "min"),
+    "max_reminders": ("Pop-ups per waiting chat", "Opening the chat starts over", 1, 20, ""),
+    "finished_max_age_h": ("", "", 1, 168, "h"),
+    "quiet_after_days": ("Move untouched chats to the Desk after", "0: never", 0, 90, "days"),
+}
+SETTINGS_SAVE_MS = 600          # a number or a name is saved once the typing stops this long
+
+
+class _Switch(QAbstractButton):
+    """An on/off switch in the theme's greys (no status colour: amber and blue mean a chat)."""
+
+    def __init__(self, on: bool):
+        super().__init__()
+        self.setCheckable(True)
+        self.setChecked(bool(on))
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedSize(self.sizeHint())
+
+    def sizeHint(self):
+        return QSize(34, 19)
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        track = QColor(T["text2"] if self.isChecked() else T["chip_on"])
+        knob = QColor(T["surface"] if self.isChecked() else T["text3"])
+        if not self.isEnabled():
+            track.setAlpha(90)
+            knob.setAlpha(120)
+        p.setPen(Qt.NoPen)
+        p.setBrush(track)
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), (h - 1) / 2, (h - 1) / 2)
+        d = h - 6
+        p.setBrush(knob)
+        p.drawEllipse(QRectF(w - d - 3 if self.isChecked() else 3, 3, d, d))
+
+
+class SettingsWindow(QWidget):
+    """Claude Buddy's settings for this computer, in plain words: the look, the reminders,
+    the list, the user's computers and the time log. Each change is written to
+    claude_buddy.json and used at once (ClaudeBuddy.change_setting); the look is kept with
+    the list's place (ClaudePanel). Rarer settings stay in the file, which a button opens.
+    Closing it only hides it."""
+
+    def __init__(self, buddy):
+        super().__init__(None, Qt.Window)
+        self.buddy = buddy
+        self.setObjectName("settings")
+        self.setAttribute(Qt.WA_StyledBackground)
+        self.setWindowTitle("Claude Buddy · Settings")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        outer.addWidget(self.scroll)
+        self.fields: dict = {}                   # {setting or part: its control}, for sync and the tests
+        self.themes: dict = {}                   # {theme: its button}
+        self.modes: dict = {}                    # {list mode: its button}
+        self._pending: dict = {}                 # {setting: value typed, not saved yet}
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.timeout.connect(self.flush)
+        self.restyle()
+        buddy.changed.connect(self.sync)
+
+    # ------------------------------------------------------------------ #
+    def present(self):
+        self.build()
+        self.fit()
+        bring_to_front(self)
+
+    def fit(self):
+        """Wide enough for its widest line (nothing cut on the right), as tall as its content
+        or the screen."""
+        body = self.scroll.widget()
+        wide = max(SETTINGS_W, body.minimumSizeHint().width() + self.scroll.verticalScrollBar().sizeHint().width() + 4)
+        self.setMinimumWidth(wide)
+        screen = QApplication.primaryScreen()
+        tall = screen.availableGeometry().height() - 80 if screen else 700
+        self.resize(wide, min(tall, body.heightForWidth(wide) if body.hasHeightForWidth() else body.sizeHint().height()) + 4)
+
+    def restyle(self):
+        """The theme in use (set again when the user picks another one)."""
+        self.setStyleSheet(SETTINGS_CSS_T.substitute(T))
+        for sw in self.findChildren(_Switch):
+            sw.update()
+
+    def hideEvent(self, ev):
+        for box in self.findChildren(QSpinBox) + self.findChildren(QDoubleSpinBox):
+            box.interpretText()                  # a number typed, Return not pressed: still saved
+        self.flush()
+        super().hideEvent(ev)
+
+    def flush(self):
+        """Save what was typed and not saved yet (the typing stopped, or the window closed)."""
+        self._save_timer.stop()
+        pending, self._pending = self._pending, {}
+        for key, value in pending.items():
+            self.buddy.change_setting(key, value)
+
+    def _later(self, key: str, value):
+        self._pending[key] = value
+        self._save_timer.start(SETTINGS_SAVE_MS)
+
+    # ------------------------------------------------------------------ #
+    def build(self):
+        b, st, panel = self.buddy, self.buddy.settings, self.buddy.panel
+        self.flush()
+        body = QWidget()
+        body.setObjectName("setbody")
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(6)
+        self.fields, self.themes, self.modes = {}, {}, {}
+
+        if panel is not None:
+            g = self._group(lay, "Look")
+            row = QHBoxLayout()
+            row.setSpacing(4)
+            for key, text in THEME_NAMES.items():
+                btn = self._choice(text, panel.theme == key)
+                btn.clicked.connect(lambda _=False, k=key: self.pick_theme(k))
+                self.themes[key] = btn
+                row.addWidget(btn)
+            self._row(g, "Colours", "Claude orange is harder to tell apart with red-green colour blindness", row,
+                      under=True)
+            row = QHBoxLayout()
+            row.setSpacing(4)
+            for mode, text in MODE_NAMES:
+                if mode == "docked" and os.name != "nt":
+                    continue                     # Windows only: the Mac keeps its menu bar
+                btn = self._choice(text, panel.mode == mode)
+                btn.clicked.connect(lambda _=False, m=mode: self.pick_mode(m))
+                self.modes[mode] = btn
+                row.addWidget(btn)
+            self._row(g, "Where the list sits", "On the edge: a small tab; rest the pointer on it", row, under=True)
+            back = QPushButton("Move it back")
+            back.clicked.connect(self.move_back)
+            self.fields["back"] = back
+            self._row(g, "Back in the top-right corner", "Drag the list's header to move it", back)
+            if b.share is not None:
+                tag = QPushButton()
+                tag.clicked.connect(lambda: color_menu(tag, panel).exec_(QCursor.pos()))
+                self.fields["color"] = tag
+                self._row(g, "This computer's colour", "Tells your computers apart in the list", tag)
+
+        g = self._group(lay, "Reminders")
+        for key in ("first_after_min", "repeat_every_min", "max_reminders"):
+            text, hint = NUMBERS[key][:2]
+            self._row(g, text, hint, self._number(key))
+
+        g = self._group(lay, "The list")
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        hours = self._number("finished_max_age_h", prefix="for ")
+        hours.setEnabled(st.include_finished)
+        row.addWidget(hours)
+        fin = self._switch("include_finished")
+        fin.toggled.connect(hours.setEnabled)
+        row.addWidget(fin)
+        self._row(g, "Show chats that finished", "In grey, until you open them", row)
+        self._row(g, "Show chats that are working", "", self._switch("list_working"))
+        text, hint = NUMBERS["quiet_after_days"][:2]
+        self._row(g, text, hint, self._number("quiet_after_days"))
+
+        g = self._group(lay, "Your computers")
+        folder = QHBoxLayout()
+        folder.setSpacing(4)
+        path = _label("", name="hint" if not st.sync_dir else "", size=8.5)
+        _elided(path, st.sync_dir or "Off", 300)
+        path.setToolTip(st.sync_dir)
+        self.fields["sync_dir"] = path
+        folder.addWidget(path)
+        pick = QPushButton("Choose…")
+        pick.clicked.connect(self.pick_folder)
+        folder.addWidget(pick)
+        if st.sync_dir:
+            off = QPushButton("Off")
+            off.clicked.connect(lambda: self.set_folder(""))
+            folder.addWidget(off)
+        folder.insertStretch(1, 1)
+        self._row(g, "Shared folder", "A folder all your computers sync (OneDrive): one list across them", folder,
+                  under=True)
+        for key, text, hint in (("list_remote", "List the other computers' chats", ""),
+                                ("remind_remote", "Pop-ups for them too", ""),
+                                ("sync_titles", "Share chat titles with them", "Off: they only see which computer")):
+            sw = self._switch(key)
+            sw.setEnabled(b.share is not None)
+            self._row(g, text, hint, sw)
+
+        g = self._group(lay, "Time log")
+        self._row(g, "Write the time log for Time Tracker", "Only when Time Tracker shares a folder",
+                  self._switch("time_log"))
+        names = QLineEdit(st.time_log_folders)
+        names.setPlaceholderText("Team handbook; Admin")
+        names.setFixedWidth(170)
+        names.textChanged.connect(lambda t: self._later("time_log_folders", t.strip()))
+        names.editingFinished.connect(self.flush)
+        self.fields["time_log_folders"] = names
+        self._row(g, "Also note these folders", "Besides the folders under Clients, with ; between", names)
+        pattern = QLineEdit(st.time_log_tickets)
+        pattern.setPlaceholderText(r"TICKET-\d+")
+        pattern.setFixedWidth(170)
+        self.fields["time_log_tickets"] = pattern
+        self._row(g, "Ticket numbers look like", "A regular expression", pattern)
+        sample = QLineEdit()
+        sample.setPlaceholderText("TICKET-1042")
+        sample.setFixedWidth(170)
+        self.fields["ticket_sample"] = sample
+        said = _label("", name="hint", size=8)
+        said.setWordWrap(True)
+        self.fields["ticket_said"] = said
+        self._row(g, "Try it on", "", sample)
+        g.addWidget(said)
+        pattern.textChanged.connect(self._tickets)
+        sample.textChanged.connect(self._tickets)
+        self._tickets()
+
+        lay.addSpacing(6)
+        foot = QHBoxLayout()
+        foot.addWidget(_label("Changes apply at once.", name="hint", size=8))
+        foot.addStretch(1)
+        open_file = QPushButton("Open the settings file")
+        open_file.setToolTip("claude_buddy.json: every setting, the rarer ones too")
+        open_file.clicked.connect(self.open_file)
+        foot.addWidget(open_file)
+        lay.addLayout(foot)
+        lay.addStretch(1)
+        self.scroll.setWidget(body)              # the previous body is deleted
+        self.sync()
+
+    def sync(self, _count=None):
+        """The look as it is now: the list may have moved to the edge, or changed colour."""
+        panel = self.buddy.panel
+        if panel is None or not self.themes:
+            return
+        try:
+            for key, btn in self.themes.items():
+                btn.setChecked(panel.theme == key)
+            for mode, btn in self.modes.items():
+                btn.setChecked(panel.mode == mode)
+            if "back" in self.fields:
+                self.fields["back"].setEnabled(panel.anchor is not None)
+            if "color" in self.fields and self.buddy.share is not None:
+                colour = self.buddy.share.color
+                name = next((n for n, v in PALETTE if v.lower() == colour.lower()), colour)
+                swatch = QPixmap(12, 12)
+                swatch.fill(QColor(colour))
+                self.fields["color"].setIcon(QIcon(swatch))
+                self.fields["color"].setText(name)
+        except RuntimeError:
+            pass                                 # its controls were deleted (the window was built again)
+
+    # ------------------------------------------------------------------ #
+    def pick_theme(self, key: str):
+        self.buddy.panel.set_theme(key)          # restyles this window too
+        self.sync()
+
+    def pick_mode(self, mode: str):
+        self.buddy.panel.set_mode(mode)
+        self.sync()
+
+    def move_back(self):
+        self.buddy.panel.reset_position()
+        self.sync()
+
+    def pick_folder(self):
+        start = self.buddy.settings.sync_dir or os.path.expanduser("~")
+        folder = QFileDialog.getExistingDirectory(self, "Shared folder for your computers", start)
+        if folder:
+            self.set_folder(folder)
+
+    def set_folder(self, folder: str):
+        self.buddy.change_setting("sync_dir", folder)
+        self.build()                             # the computers' switches follow the folder
+
+    def open_file(self):
+        path = os.path.join(cb.data_dir(), cb.SETTINGS_FILE)
+        if not os.path.exists(path):
+            cb.save_setting("list_max_age_days", self.buddy.settings.list_max_age_days)   # a file to open
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    def _tickets(self, _text=None):
+        pattern, said = self.fields["time_log_tickets"], self.fields["ticket_said"]
+        ok, words = cb.ticket_test(pattern.text(), self.fields["ticket_sample"].text())
+        said.setText(words)
+        said.setObjectName("hint" if ok else "bad")
+        said.style().unpolish(said)              # the new name's colour
+        said.style().polish(said)
+        if ok:
+            self._later("time_log_tickets", pattern.text().strip())
+        else:
+            self._pending.pop("time_log_tickets", None)   # kept as it was until it reads
+
+    # ------------------------------------------------------------------ #
+    def _group(self, lay, title: str) -> QVBoxLayout:
+        lay.addSpacing(4)
+        lay.addWidget(_label(title, name="section", size=8.5, bold=True))
+        box = QFrame()
+        box.setObjectName("group")
+        inner = QVBoxLayout(box)
+        inner.setContentsMargins(12, 6, 12, 6)
+        inner.setSpacing(0)
+        lay.addWidget(box)
+        return inner
+
+    def _row(self, group, text: str, hint: str, control, *, under: bool = False):
+        """A line of the group: the words on the left (a hint under them), the control on the
+        right, or under the words (`under`) when it is wide. A hairline between lines."""
+        if group.count():
+            rule = QFrame()
+            rule.setObjectName("rule")
+            rule.setFixedHeight(1)
+            group.addWidget(rule)
+        line = QWidget()
+        outer = QVBoxLayout(line) if under else QHBoxLayout(line)
+        outer.setContentsMargins(0, 6, 0, 6)
+        outer.setSpacing(6 if under else 10)
+        words = QVBoxLayout()
+        words.setSpacing(1)
+        words.addWidget(_label(text, size=9))
+        if hint:
+            h = _label(hint, name="hint", size=7.5)
+            h.setWordWrap(True)
+            words.addWidget(h)
+        outer.addLayout(words, 1)
+        if isinstance(control, QLayout):
+            if under and not any(control.itemAt(i).spacerItem() for i in range(control.count())):
+                control.addStretch(1)            # buttons to the left, unless the layout placed them
+            outer.addLayout(control)
+        else:
+            outer.addWidget(control, 0, Qt.AlignRight | Qt.AlignVCenter)
+        group.addWidget(line)
+
+    def _choice(self, text: str, on: bool) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setCheckable(True)
+        btn.setChecked(on)
+        btn.setAutoExclusive(False)              # checked by sync, from what is in use
+        btn.setCursor(Qt.PointingHandCursor)
+        return btn
+
+    def _switch(self, key: str) -> _Switch:
+        sw = _Switch(getattr(self.buddy.settings, key))
+        sw.toggled.connect(lambda on, k=key: self.buddy.change_setting(k, bool(on)))
+        self.fields[key] = sw
+        return sw
+
+    def _number(self, key: str, prefix: str = ""):
+        _text, _hint, low, high, unit = NUMBERS[key]
+        value = getattr(self.buddy.settings, key)
+        whole = isinstance(value, int) or float(value).is_integer()
+        box = QSpinBox() if isinstance(value, int) else QDoubleSpinBox()
+        if isinstance(box, QDoubleSpinBox):
+            box.setDecimals(0 if whole else 1)
+        box.setRange(low, max(high, value))
+        box.setValue(value)
+        box.setSuffix(f" {unit}" if unit else "")
+        box.setPrefix(prefix)
+        box.setFixedWidth(QFontMetrics(box.font()).horizontalAdvance(f"{prefix}{high} {unit}") + 44)
+        box.setAlignment(Qt.AlignRight)
+        box.setKeyboardTracking(False)           # arrows and Return save; typing saves when it stops
+        box.valueChanged.connect(lambda v, k=key, t=type(value): self._later(k, t(v)))
+        self.fields[key] = box
+        return box
+
+
+# --------------------------------------------------------------------------- #
+# Colour themes, picked per computer in the Settings window
 # --------------------------------------------------------------------------- #
 _CLAUDE = dict(
     surface="#353432", border="#55534e", text="#faf9f5", text2="#b8b5ab", text3="#a29f96", hover="#42413d",
@@ -2869,14 +3272,13 @@ class DockBar(QWidget):
             act.setCheckable(True)
             act.setChecked(edge == self.edge)
             act.triggered.connect(lambda _=False, e=edge: self.manager.panel.set_dock_edge(self.screen_name, e))
-        add_style_menu(menu, self.manager.panel)
-        add_hide_action(menu, self.manager.panel)
         menu.addSeparator()
         if self.buddy.paused():
             menu.addAction("Resume reminders").triggered.connect(self.buddy.resume)
         else:
             menu.addAction("Pause reminders for 1 hour").triggered.connect(lambda: self.buddy.pause(60))
-        add_version_line(menu, self.buddy)
+        add_hide_action(menu, self.manager.panel)
+        add_settings_lines(menu, self.buddy)
         menu.exec_(ev.globalPos())
 
 
