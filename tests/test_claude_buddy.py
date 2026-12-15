@@ -1877,7 +1877,8 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         out = json.loads(p.stdout.strip().splitlines()[-1])
         self.assertEqual(out, {
-            "tabs": {"waiting": ["Waiting 1"], "projects": ["Projects 2"]}, "rows": 1, "edge": [True, True],
+            "tabs": {"waiting": ["Waiting 1"], "projects": ["Projects 2"], "settings": ["⚙"]}, "rows": 1,
+            "edge": [True, True],
             "all": {"tab": "projects", "chips": ["All", "Contoso", "Fabrikam"], "rows": 0,
                     "lines": {"Contoso": ["Contoso", "1", "10 min", "›"], "Fabrikam": ["Fabrikam", "1 d", "›"]}},
             "contoso": [["●", "Fix the thing", "10 min"]], "opened": [cb.deep_link(self.sid)],
@@ -1970,11 +1971,11 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "out['snapped'] = [p.mode, p.anchor['side'], p.tucked, cb.load_panel_state()['mode']]\n"
             "p.drag_start(); p.move(s.left() + (s.width() - p.width()) // 2, 200); p.drag_end(True)\n"
             "out['floats'] = [p.mode, cb.load_panel_state()['mode']]\n"
-            "b.open_settings(); w = b.settings_window\n"
+            "b.open_settings(); w = p.settings_form\n"
             "out['colours'] = [btn.text() for btn in w.themes.values()]\n"
             "w.themes['light'].click()\n"
             "out['light'] = [cbq.THEME, cbq.DOT_COLOURS[cb.KIND_NEEDS_YOU], '#1f1e1d' in p.styleSheet(),\n"
-            "                cb.load_panel_state()['theme'], '#faf9f5' in w.styleSheet(),\n"
+            "                cb.load_panel_state()['theme'], '#1f1e1d' in w.styleSheet(),\n"
             "                [k for k, btn in w.themes.items() if btn.isChecked()]]\n"
             "p.set_theme('nope')\n"
             "out['unknown'] = [cbq.THEME, cbq.DOT_COLOURS[cb.KIND_NEEDS_YOU]]\n"
@@ -1993,7 +1994,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "busy": [True, True, 2],                                   # busier than usual: the bar's light sweeps
             "snapped": ["edge", "right", False, "edge"],               # pushed against the side: tucks there
             "floats": ["floating", "floating"],                        # dragged well away: floats again
-            "colours": ["Claude dark", "Claude orange", "Light", "Midnight"],
+            "colours": ["Dark", "Orange", "Light", "Midnight"],
             "light": ["light", "#b7791f", True, "light", True, ["light"]], "unknown": ["claude", "#e9b44c"],
             "paused": [True, False, False]})                                  # reminders paused: no pulse
 
@@ -2587,7 +2588,8 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "       'menu': [a.text() for a in m.actions() if a.menu() or a.text() in\n"
             "                ('Back to the top-right corner', 'Settings…')]}\n"
             "b.open_settings()\n"
-            "out['places'] = [btn.text() for btn in b.settings_window.modes.values()]\n"
+            "out['places'] = [btn.text() for btn in p.settings_form.modes.values()]\n"
+            "p.show_tab('waiting')\n"
             "where = [QPoint(5, 5)]\n"                     # the pointer: far from the list
             "p._cursor = lambda: where[0]\n"
             "p.set_mode('edge')\n"
@@ -2768,15 +2770,15 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "b.has_lock()\n"
             "p = cbq.ClaudePanel(b)\n"
             "b.tick()\n"
-            "b.open_settings()\n"
-            "sw = b.settings_window.fields['list_remote']\n"
-            "source = lambda: [sw.isEnabled(), sw.isChecked()]\n"
+            "def source():\n"
+            "    b.open_settings(); sw = p.settings_form.fields['list_remote']\n"
+            "    return [sw.isEnabled(), sw.isChecked()], sw\n"
             "out = {'only_here': sorted(r.property('desktop_id') for r in p.rows)}\n"
-            "out['menu'] = source()\n"
-            "sw.click(); app.processEvents()\n"
+            "out['menu'], sw = source()\n"
+            "sw.click(); p.show_tab('waiting'); app.processEvents()\n"
             "out['all'] = sorted(r.property('desktop_id') for r in p.rows)\n"
             "out['saved'] = json.load(open(sys.argv[1], encoding='utf-8'))\n"
-            "out['menu_after'] = source()\n"
+            "out['menu_after'] = source()[0]\n"
             "out['reload'] = cb.load_settings().list_remote\n"
             "b.stop()\n"
             "print(json.dumps(out))\n")
@@ -2792,7 +2794,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertEqual(out["menu_after"], [True, True])
         self.assertTrue(out["reload"])
 
-    def test_settings_window(self):
+    def test_settings_tab(self):
         shared = os.path.join(self.tmp, "OneDrive", "Claude Buddy")
         os.makedirs(shared)
         script = (
@@ -2815,8 +2817,13 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "b.tick()\n"
             "m = QMenu(); cbq.add_settings_lines(m, b)\n"
             "out = {'lines': [a.text() for a in m.actions() if a.text()][:1]}\n"
-            "b.open_settings(); w = b.settings_window\n"
-            "out['shown'] = [w.isVisible(), w.windowTitle()]\n"
+            "from PyQt5.QtCore import Qt\n"
+            "focus = lambda: not (p.windowFlags() & Qt.WindowDoesNotAcceptFocus)\n"
+            "out['before'] = [p.tab, focus()]\n"
+            "b.open_settings(); w = p.settings_form\n"
+            "out['shown'] = [p.tab, w.isVisible(), focus(), p.isVisible()]\n"
+            "b.tick(); app.processEvents()\n"
+            "out['kept'] = p.settings_form is w and w.isVisible()\n"
             "w.fields['first_after_min'].setValue(10); w.flush()\n"
             "out['number'] = [b.settings.first_after_min, b.reminders.settings.first_after_min,\n"
             "                 cb.load_settings().first_after_min]\n"
@@ -2834,8 +2841,9 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "                 computers(), 'color' in w.fields]\n"
             "w.set_folder('')\n"
             "out['unshared'] = [b.share is None, b.here, cb.load_settings().sync_dir, computers()]\n"
-            "w.close()\n"
-            "out['closed'] = [w.isVisible(), b.settings_window is w]\n"
+            "w.fields['first_after_min'].setValue(7)\n"
+            "p.tabs['settings'].clicked.emit()\n"
+            "out['closed'] = [p.tab, p.settings_form is None, focus(), cb.load_settings().first_after_min]\n"
             "b.stop()\n"
             "print(json.dumps(out))\n")
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
@@ -2844,7 +2852,9 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         out = json.loads(p.stdout.strip().splitlines()[-1])
         self.assertEqual(out["lines"], ["Settings…"])
-        self.assertEqual(out["shown"], [True, "Claude Buddy · Settings"])
+        self.assertEqual(out["before"], ["waiting", False])                   # the list never takes the keyboard
+        self.assertEqual(out["shown"], ["settings", True, True, True])        # ... but in Settings, to type
+        self.assertTrue(out["kept"])                                           # a poll keeps the form
         self.assertEqual(out["number"], [10.0, 10.0, 10.0])                 # in use at once, and kept
         self.assertEqual(out["alone"], [[False, False, False], False])     # no shared folder: nothing to share
         self.assertEqual(out["switch"], [False, False])
@@ -2852,7 +2862,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertEqual(out["good"], ["Finds TICKET-1042", "TICKET-\\d+"])
         self.assertEqual(out["shared"], [True, "Cloud PC", True, [True, True, True], True])   # no restart
         self.assertEqual(out["unshared"], [True, None, "", [False, False, False]])
-        self.assertEqual(out["closed"], [False, True])                      # closing only hides it
+        self.assertEqual(out["closed"], ["waiting", True, False, 7.0])     # the gear again: back, typed saved
 
     def test_hide_the_list_and_bring_it_back(self):
         script = (

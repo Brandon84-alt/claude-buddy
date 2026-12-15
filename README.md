@@ -91,10 +91,12 @@ anywhere. It comes and goes with the Claude app: nothing on screen while Claude 
   "Pin for later…", "Done", and "Open the Desk". **Right-click the list** for "Open the
   Desk", "Projects", "Bring back", "Pause reminders for 1 hour", "Hide the list", "Lock
   position" and "Settings…".
-- **Settings…** (at the bottom of every right-click menu, and of the tray or menu bar icon's
-  menu) opens a window with this computer's settings in plain words: colours, where the list
-  sits, reminders, which chats the list shows, your computers and the time log. A change is
-  used at once, no restart (see "Settings").
+- **Settings, in the list itself.** The ⚙ next to the Waiting and Projects tabs (or
+  "Settings…" at the bottom of every right-click menu, and of the tray or menu bar icon's
+  menu) turns the list to its Settings tab: this computer's settings in plain words, colours,
+  where the list sits, reminders, which chats the list shows, your computers and the time log.
+  A change is used at once, no restart. Click ⚙ again, or another tab, to go back (see
+  "Settings").
 - **Which version?** The last line of every right-click menu (the list, the docked strip,
   the tray or menu bar icon): "Claude Buddy 1.18.0 · up to date (checked 18:35)", or what
   stopped the last update check. Also at the bottom of the Desk.
@@ -165,9 +167,9 @@ anywhere. It comes and goes with the Claude app: nothing on screen while Claude 
 - **Easy to read with colour blindness.** Amber (needs you) and blue (to review) stay easy to
   tell apart with red-green colour blindness, and every state also has its own shape or
   words: a glowing dot, a ring, 📌, ⚠, and the header's words.
-- **Four themes.** In Settings, "Colours": **Claude dark** (the default),
-  **Claude orange** (needs you in Claude's own orange; harder to tell apart with red-green
-  colour blindness), **Light**, or **Midnight** (near black, more contrast). Each computer
+- **Four themes.** In Settings, "Colours": **Dark** (Claude's dark theme, the default),
+  **Orange** (needs you in Claude's own orange; harder to tell apart with red-green colour
+  blindness), **Light**, or **Midnight** (near black, more contrast). Each computer
   keeps its own choice.
 
 ### Projects
@@ -468,12 +470,14 @@ and noted once in `claude_buddy_update.log`. `time_log: false` turns it off.
 
 ## Settings (optional)
 
-**The Settings window** (right-click the list, or the tray or menu bar icon, then
-"Settings…") covers what most people change: colours, where the list sits, the reminders,
+**The list's Settings tab** (the ⚙ next to Waiting and Projects, or "Settings…" in any
+right-click menu) covers what most people change: colours, where the list sits, the reminders,
 finished and working chats, when untouched chats move to the Desk, the shared folder and what
 it shares, and the time log's folders and ticket pattern (with a box to try the pattern on a
 ticket number; a pattern that doesn't read is never saved). Each change is written to
-`claude_buddy.json` and used at once. "Open the settings file" opens the file itself.
+`claude_buddy.json` and used at once. "Open the settings file" opens the file itself. While
+the tab is open, the list can take the keyboard (to type in its boxes) and stays out in "On the
+edge" style; otherwise it never takes the keyboard from the window you work in.
 
 Every setting, the rarer ones too, is in `claude_buddy.json` in the data folder (Windows
 `%LOCALAPPDATA%\TimeTracker\data\`, macOS `~/Library/Application Support/TimeTracker/data/`).
