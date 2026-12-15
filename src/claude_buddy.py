@@ -1061,6 +1061,23 @@ def panel_position(w: int, h: int, screen, anchor: dict | None, *, margin: int, 
     return max(sx, min(x, sx + sw - w)), max(sy, min(y, sy + sh - h))
 
 
+def window_place(w: int, h: int, screen, near=None, *, gap: int = 12, room: int = 40) -> tuple:
+    """(x, y, w, h) of a window opened from a menu (Settings, the Desk) on screen (sx, sy, sw,
+    sh), the area without the taskbar: beside `near` (the list's (x, y, w, h)) when the list
+    is on that screen, on the side with room for it, its top level with the list's; else in
+    the middle of the screen. Never taller than the screen less `room`, always fully on it."""
+    sx, sy, sw, sh = screen
+    w, h = min(w, sw), min(h, max(200, sh - room))
+    if near is not None and sx <= near[0] + near[2] // 2 < sx + sw and sy <= near[1] + near[3] // 2 < sy + sh:
+        nx, ny, nw, _nh = near
+        left, right = nx - gap - w, nx + nw + gap
+        x = left if left >= sx or right + w > sx + sw and nx - sx > sx + sw - (nx + nw) else right
+        y = ny
+    else:
+        x, y = sx + (sw - w) // 2, sy + (sh - h) // 2
+    return max(sx, min(x, sx + sw - w)), max(sy, min(y, sy + sh - h)), w, h
+
+
 def edge_line_rect(panel_y: int, screen, side: str, *, w: int, h: int) -> tuple:
     """(x, y, w, h) of the line the list leaves when it is tucked away (edge mode): against
     the `side` edge of screen (sx, sy, sw, sh: the area without the taskbar), level with

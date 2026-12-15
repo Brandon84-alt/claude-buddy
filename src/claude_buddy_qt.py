@@ -2282,6 +2282,25 @@ QFrame#act:hover { background: $tab_on; }
 DESK_W, DESK_H = 520, 620
 
 
+def place_window(win, panel, w: int, h: int):
+    """A window opened from a menu (Settings, the Desk): on the screen the pointer is on (where
+    the menu was), beside the list when the list is there (cb.window_place). Only when it
+    opens: one already open stays where the user put it."""
+    if win.isVisible():
+        return
+    screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+    if screen is None:
+        win.resize(w, h)
+        return
+    near = None
+    if panel is not None and panel.isVisible() and not getattr(panel, "tucked", False):
+        g = panel.frameGeometry()
+        near = (g.x() + SHADOW, g.y() + SHADOW, g.width() - 2 * SHADOW, g.height() - 2 * SHADOW)
+    x, y, w, h = cb.window_place(w, h, _rect(screen.availableGeometry()), near)
+    win.resize(w, h)
+    win.move(x, y)
+
+
 def bring_to_front(widget):
     """Show a window that takes the keyboard (the Desk, the pin dialog) in front of the
     others; macOS: activate the app first, a menu-bar app is never active on its own."""
@@ -2404,6 +2423,7 @@ class DeskWindow(QWidget):
 
     def present(self):
         self.refresh(force=True)
+        place_window(self, self.buddy.panel, self.width(), self.height())
         bring_to_front(self)
 
     def resizeEvent(self, ev):
@@ -2644,18 +2664,17 @@ class SettingsWindow(QWidget):
     # ------------------------------------------------------------------ #
     def present(self):
         self.build()
-        self.fit()
+        place_window(self, self.buddy.panel, *self.fit())
         bring_to_front(self)
 
-    def fit(self):
-        """Wide enough for its widest line (nothing cut on the right), as tall as its content
-        or the screen."""
+    def fit(self) -> tuple:
+        """(w, h): wide enough for its widest line (nothing cut on the right), as tall as its
+        content (place_window keeps it within the screen)."""
         body = self.scroll.widget()
         wide = max(SETTINGS_W, body.minimumSizeHint().width() + self.scroll.verticalScrollBar().sizeHint().width() + 4)
         self.setMinimumWidth(wide)
-        screen = QApplication.primaryScreen()
-        tall = screen.availableGeometry().height() - 80 if screen else 700
-        self.resize(wide, min(tall, body.heightForWidth(wide) if body.hasHeightForWidth() else body.sizeHint().height()) + 4)
+        tall = body.heightForWidth(wide) if body.hasHeightForWidth() else body.sizeHint().height()
+        return wide, tall + 4
 
     def restyle(self):
         """The theme in use (set again when the user picks another one)."""

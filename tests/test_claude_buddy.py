@@ -473,6 +473,16 @@ class MiscTest(unittest.TestCase):
             self.assertEqual((s.repeat_every_min, s.poll_s), (20, 15))
             self.assertEqual(cb.load_settings(os.path.join(tmp, "missing.json")), cb.Settings())
 
+    def test_window_place(self):
+        """Settings and the Desk open beside the list, on its screen; else in the middle."""
+        main, side = (0, 25, 1920, 1055), (1920, 0, 1440, 900)        # two screens, the list on the second
+        listed = (3000, 60, 340, 400)                                  # top right of the second screen
+        self.assertEqual(cb.window_place(520, 700, side, listed), (2468, 60, 520, 700))   # to its left, level
+        self.assertEqual(cb.window_place(520, 2000, side, listed), (2468, 40, 520, 860))  # never taller than the screen
+        self.assertEqual(cb.window_place(520, 700, side, (1940, 60, 340, 400)), (2292, 60, 520, 700))   # list on the left
+        self.assertEqual(cb.window_place(520, 700, main, listed), (700, 202, 520, 700))   # not on this screen: middle
+        self.assertEqual(cb.window_place(520, 700, main), (700, 202, 520, 700))
+
     def test_setting_value(self):
         """What the Settings window writes is checked the way the file is read."""
         self.assertEqual(cb.setting_value("first_after_min", 10), 10.0)
