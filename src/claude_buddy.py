@@ -1264,8 +1264,10 @@ def with_clients(waiting, chats: dict) -> list:
 def _done_state(raw) -> dict:
     """{"marks": {desktop_id: {"since", "turn", "at"}}, "cleared_ms": int,
     "later": {desktop_id: {"on", "at"[, "note", "wake", "title", "where"]}},
-    "undone": {desktop_id: ms}} from parsed JSON; anything malformed is dropped."""
-    state = {"marks": {}, "cleared_ms": 0, "later": {}, "undone": {}}
+    "undone": {desktop_id: ms},
+    "snooze": {desktop_id: {"since", "turn", "until", "at"[, "back"]}}} from parsed JSON;
+    anything malformed is dropped."""
+    state = {"marks": {}, "cleared_ms": 0, "later": {}, "undone": {}, "snooze": {}}
     if not isinstance(raw, dict):
         return state
     state["cleared_ms"] = _int(raw.get("cleared_ms")) or 0
@@ -1289,6 +1291,14 @@ def _done_state(raw) -> dict:
                 and _int(m.get("since")) is not None and _int(m.get("at")) is not None):
             turn = m.get("turn") if isinstance(m.get("turn"), str) and m.get("turn") else None
             state["marks"][sid] = {"since": m["since"], "turn": turn, "at": m["at"]}
+    snooze = raw.get("snooze")
+    for sid, m in (snooze.items() if isinstance(snooze, dict) else ()):
+        if (isinstance(sid, str) and isinstance(m, dict) and _int(m.get("since")) is not None
+                and _int(m.get("until")) is not None and _int(m.get("at")) is not None):
+            turn = m.get("turn") if isinstance(m.get("turn"), str) and m.get("turn") else None
+            state["snooze"][sid] = {"since": m["since"], "turn": turn, "until": m["until"], "at": m["at"]}
+            if m.get("back") is True:
+                state["snooze"][sid]["back"] = True
     return state
 
 
@@ -1375,6 +1385,64 @@ def is_done(w, done: dict) -> bool:
 def split_done(waiting, done: dict) -> tuple:
     """(shown, hidden), both in the given order."""
     return [w for w in waiting if not is_done(w, done)], [w for w in waiting if is_done(w, done)]
+
+
+# --------------------------------------------------------------------------- #
+# Snoozed: one chat off the list, the count and the pop-ups for a short while, on the turn
+# it waits on. When the time is up it is back, with a pop-up at once; a new turn (the user
+# answered, or Claude wrote again) ends the snooze. Kept with the done marks, so a restart
+# and the user's other computers keep it too.
+# --------------------------------------------------------------------------- #
+SNOOZE_CHOICES = ((30, "Remind me in 30 min"), (60, "Remind me in 1 h"))
+SNOOZE_KEEP_MS = 24 * H                      # a snooze over this long ago is dropped
+SNOOZE_WAKE_MS = H                           # over this recently: its chat still pops up for it
+
+
+def set_snooze(state: dict, w, until_ms: int, now_ms: int, *, back: bool = False) -> None:
+    """Snooze the turn w waits on until until_ms, or bring it back now (back: no pop-up,
+    and also where another computer snoozed it). The newest choice on any computer wins."""
+    snooze = {sid: m for sid, m in state.get("snooze", {}).items()
+              if now_ms - max(m["until"], m["at"]) <= SNOOZE_KEEP_MS}
+    mark = {"since": w.since_ms, "turn": w.turn, "until": int(min(until_ms, now_ms) if back else until_ms),
+            "at": now_ms}
+    if back:
+        mark["back"] = True
+    snooze[w.desktop_id] = mark
+    state["snooze"] = snooze
+
+
+def effective_snoozes(states) -> dict:
+    """{desktop_id: the newest snooze mark}, from this computer's and the user's others'."""
+    latest: dict = {}
+    for s in states:
+        for sid, m in s.get("snooze", {}).items():
+            if sid not in latest or m["at"] > latest[sid]["at"]:
+                latest[sid] = m
+    return latest
+
+
+def snooze_of(w, snoozes: dict) -> dict | None:
+    """The snooze mark on the turn w waits on (the same assistant turn, or one not newer
+    than the mark, as for done); None when there is none or the chat has moved on."""
+    m = snoozes.get(w.desktop_id)
+    if m is None or m.get("back"):
+        return None
+    same = (m["turn"] is not None and m["turn"] == w.turn) or w.since_ms <= m["since"]
+    return m if same and w.kind != KIND_WORKING else None
+
+
+def split_snoozed(waiting, snoozes: dict, now_ms: int) -> tuple:
+    """(shown, snoozed): the chats whose turn is snoozed until later than now_ms go."""
+    def asleep(w):
+        m = snooze_of(w, snoozes)
+        return m is not None and now_ms < m["until"]
+    return [w for w in waiting if not asleep(w)], [w for w in waiting if asleep(w)]
+
+
+def snooze_text(w, snoozes: dict) -> str:
+    """'back at 15:30' for a snoozed chat, '' for another."""
+    m = snooze_of(w, snoozes)
+    return "back at " + time.strftime("%H:%M", time.localtime(m["until"] / 1000)) if m else ""
 
 
 # --------------------------------------------------------------------------- #
@@ -2860,8 +2928,12 @@ class Reminders:
     _last: dict = field(default_factory=dict)
     _seen: dict = field(default_factory=dict)
     _snooze: dict = field(default_factory=dict)
+    _woke: dict = field(default_factory=dict)
 
     def snooze(self, desktop_id: str, until_ms: int) -> None:
+        """No pop-up for this chat before until_ms; then one at once (the user asked for it:
+        also past max_reminders and toast_max_age_h), and the usual cycle from there. Within
+        SNOOZE_WAKE_MS of until_ms only: a snooze that ended long ago pops nothing."""
         self._snooze[desktop_id] = until_ms
 
     def due(self, waiting, now_ms: int, *, viewing=None) -> list:
@@ -2877,16 +2949,27 @@ class Reminders:
         ids = {w.desktop_id for w in waiting}
         for k in [k for k in self._snooze if k not in ids]:
             del self._snooze[k]
+        for k in [k for k, at in self._woke.items() if now_ms - at > 2 * SNOOZE_WAKE_MS]:
+            del self._woke[k]
         out = []
         for w in waiting:
             if w.kind not in ACTIONABLE or w.read:
                 continue                             # a finished or read chat is listed, never popped up
             k = (w.desktop_id, w.since_ms)
+            until = self._snooze.get(w.desktop_id, 0)
+            wake = 0 < until <= now_ms and now_ms - until <= SNOOZE_WAKE_MS and (w.desktop_id, until) not in self._woke
             if w.desktop_id in views:
                 self._seen[k] = now_ms
                 self._count[k] = 0
+                if wake:                             # on screen as it wakes: seen, no pop-up for it
+                    self._woke[(w.desktop_id, until)] = now_ms
                 continue
-            if now_ms < self.paused_until_ms or now_ms < self._snooze.get(w.desktop_id, 0):
+            if now_ms < self.paused_until_ms or now_ms < until:
+                continue
+            if wake:                                 # its snooze just ended: now, then the usual cycle
+                self._woke[(w.desktop_id, until)] = now_ms
+                self._count[k], self._last[k] = 1, now_ms
+                out.append(w)
                 continue
             if now_ms - w.since_ms > st.toast_max_age_h * H:
                 continue

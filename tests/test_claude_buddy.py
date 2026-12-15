@@ -412,6 +412,31 @@ class ReminderTest(unittest.TestCase):
         self.r.snooze("local_a", NOW + 60 * MIN)
         self.assertEqual(self.r.due([a, b], NOW + 11 * MIN), [b])
 
+    def test_snooze_ends_with_a_popup(self):
+        w = _w(since=NOW)
+        for t in (5, 25, 45):
+            self.assertEqual(self.r.due([w], NOW + t * MIN), [w])
+        self.r.snooze(w.desktop_id, NOW + 60 * MIN)
+        self.assertEqual(self.r.due([w], NOW + 59 * MIN), [])
+        self.assertEqual(self.r.due([w], NOW + 60 * MIN), [w])          # past max_reminders: asked for
+        self.assertEqual(self.r.due([w], NOW + 61 * MIN), [])
+        self.assertEqual(self.r.due([w], NOW + 80 * MIN), [w])          # then the usual cycle
+        old = _w("local_old", since=NOW - 13 * 60 * MIN)                 # past toast_max_age_h too
+        self.r.snooze(old.desktop_id, NOW)
+        self.assertEqual(self.r.due([old], NOW + MIN), [old])
+        late = _w("local_late", since=NOW - 13 * 60 * MIN)               # ended long ago: no pop-up
+        self.r.snooze(late.desktop_id, NOW - 2 * 60 * MIN)
+        self.assertEqual(self.r.due([late], NOW), [])
+        seen = _w("local_seen", since=NOW)                               # on screen as it wakes: seen
+        self.r.snooze(seen.desktop_id, NOW + 10 * MIN)
+        self.assertEqual(self.r.due([seen], NOW + 10 * MIN, viewing=seen.desktop_id), [])
+        self.assertEqual(self.r.due([seen], NOW + 11 * MIN), [])
+        quiet = _w("local_quiet", since=NOW - 13 * 60 * MIN)             # paused as it wakes: after the pause
+        self.r.snooze(quiet.desktop_id, NOW + 10 * MIN)
+        self.r.paused_until_ms = NOW + 20 * MIN
+        self.assertEqual(self.r.due([quiet], NOW + 10 * MIN), [])
+        self.assertEqual(self.r.due([quiet], NOW + 20 * MIN), [quiet])
+
     def test_new_turn_starts_fresh(self):
         w1 = _w(since=NOW)
         for t in (5, 25, 45):
@@ -1523,6 +1548,37 @@ class ClaudeAppOpenTest(unittest.TestCase):
         self.assertTrue(all(p.lower().endswith("claude.exe") for p in paths))
 
 
+class SnoozeTest(unittest.TestCase):
+    def test_one_chat_for_a_while_on_its_turn(self):
+        a = cb.Waiting("local_a", "Invoice export", None, cb.KIND_NEEDS_YOU, NOW, None, None, "u1")
+        b = cb.Waiting("local_b", "Price list", None, cb.KIND_REVIEW, NOW, None, None, "u2")
+        mac = cb._done_state(None)
+        cb.set_snooze(mac, a, NOW + 30 * MIN, NOW)
+        snoozes = cb.effective_snoozes([mac])
+        self.assertEqual(cb.split_snoozed([a, b], snoozes, NOW + 29 * MIN), ([b], [a]))
+        self.assertEqual(cb.split_snoozed([a, b], snoozes, NOW + 30 * MIN), ([a, b], []))     # time is up
+        answered = replace(a, kind=cb.KIND_WORKING, since_ms=NOW + 5 * MIN, turn=None)
+        self.assertEqual(cb.split_snoozed([answered], snoozes, NOW + 6 * MIN), ([answered], []))
+        new_turn = replace(a, since_ms=NOW + 9 * MIN, turn="u9")                  # Claude wrote again
+        self.assertEqual(cb.split_snoozed([new_turn], snoozes, NOW + 10 * MIN), ([new_turn], []))
+        self.assertIsNone(cb.snooze_of(new_turn, snoozes))
+        opened = replace(a, read=True)                                            # opened, not answered
+        self.assertEqual(cb.split_snoozed([opened], snoozes, NOW + 10 * MIN), ([], [opened]))
+        self.assertTrue(cb.snooze_text(a, snoozes).startswith("back at "))
+        self.assertEqual(cb.snooze_text(b, snoozes), "")
+        saved = cb._done_state(json.loads(json.dumps(mac)))                      # a restart keeps it
+        self.assertEqual(saved["snooze"], mac["snooze"])
+        self.assertEqual(cb._done_state({"snooze": {"local_x": {"since": "x"}, 5: {}}})["snooze"], {})
+        pc = cb._done_state(None)                                                # the other computer
+        self.assertEqual(cb.split_snoozed([a], cb.effective_snoozes([pc, mac]), NOW + MIN), ([], [a]))
+        cb.set_snooze(pc, a, NOW + 2 * MIN, NOW + 2 * MIN, back=True)             # brought back there
+        both = cb.effective_snoozes([mac, pc])
+        self.assertEqual(cb.split_snoozed([a], both, NOW + 3 * MIN), ([a], []))
+        self.assertIsNone(cb.snooze_of(a, both))                                 # and no pop-up for it
+        cb.set_snooze(mac, b, NOW + 60 * MIN, NOW + 25 * 60 * MIN)                # a day later: old marks go
+        self.assertEqual(sorted(mac["snooze"]), ["local_b"])
+
+
 class DoneTest(unittest.TestCase):
     def test_done_until_the_chat_ends_a_new_turn(self):
         d = _session()
@@ -1532,7 +1588,7 @@ class DoneTest(unittest.TestCase):
                          .waiting.turn, "u9")
         other = _w("local_b")
         state = cb.load_done(os.path.join(tempfile.gettempdir(), "no-such-dir", "done.json"))
-        self.assertEqual(state, {"marks": {}, "cleared_ms": 0, "later": {}, "undone": {}})
+        self.assertEqual(state, {"marks": {}, "cleared_ms": 0, "later": {}, "undone": {}, "snooze": {}})
         cb.mark_done(state, w, NOW, keep_ms=WEEK)
         done = cb.effective_done([state])
         self.assertEqual(cb.split_done([w, other], done), ([other], [w]))
@@ -1568,7 +1624,7 @@ class DoneTest(unittest.TestCase):
                 json.dump({"marks": {"local_x": {"since": "a", "at": 1}, "local_y": [1],
                                      "local_z": {"since": 5, "at": 6, "turn": 3}}, "cleared_ms": "x"}, f)
             self.assertEqual(cb.load_done(p), {"marks": {"local_z": {"since": 5, "turn": None, "at": 6}},
-                                               "cleared_ms": 0, "later": {}, "undone": {}})
+                                               "cleared_ms": 0, "later": {}, "undone": {}, "snooze": {}})
 
     def test_shared_turns_and_marks(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1797,6 +1853,52 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "after_poll": ["projects", "contoso", 1], "back_to_all": ["Contoso", "Fabrikam"],
             "waiting_again": ["waiting", 1, []], "empty_hides": False, "menu_opens": [True, "projects"],
             "menu": ["Projects: your chats by folder"]})
+
+    def test_snooze_one_chat(self):
+        self.assertEqual(cbq.head_lines([], snoozed=1), ("Nothing waiting", "", "1 snoozed"))
+        self.assertEqual(cbq.head_lines([_w()], True, snoozed=2)[2], "2 snoozed · reminders paused")
+        script = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {_SRC!r})\n"
+            "from PyQt5.QtCore import QObject, pyqtSignal\n"
+            "from PyQt5.QtWidgets import QApplication, QMenu\n"
+            "app = QApplication([])\n"
+            "import claude_buddy as cb, claude_buddy_qt as cbq\n"
+            "cb.claude_in_front = lambda exe=None: False\n"
+            "cb.claude_app_open = lambda **k: True\n"
+            "class Tray(QObject):\n"
+            "    messageClicked = pyqtSignal()\n"
+            "    def __init__(self): super().__init__(); self.shown = []\n"
+            "    def showMessage(self, *a): self.shown.append(a[0])\n"
+            "    def icon(self): return None\n"
+            "b = cbq.ClaudeBuddy(Tray(), integrated=False)\n"
+            "b.has_lock()\n"
+            "p = cbq.ClaudePanel(b)\n"
+            "b.tick()\n"
+            "sid = b.waiting[0].desktop_id\n"
+            "m = QMenu(); cbq.add_chat_actions(m, b, sid)\n"
+            "out = {'menu': [a.text() for a in m.actions()][:2]}\n"
+            "b.snooze(sid, 30)\n"
+            "m = QMenu(); b.fill_menu(m)\n"
+            "out['snoozed'] = [len(b.waiting), [w.desktop_id for w in b.snoozed] == [sid],\n"
+            "                  [a.text().split('  ·  ')[0] for a in m.actions() if 'nooze' in a.text() or '\u23f0' in a.text()]]\n"
+            "b.stop()\n"
+            "b2 = cbq.ClaudeBuddy(Tray(), integrated=False)\n"
+            "b2.has_lock(); b2.tick()\n"
+            "out['restart'] = [len(b2.waiting), len(b2.snoozed)]\n"
+            "b2.wake()\n"
+            "out['back'] = [len(b2.waiting), len(b2.snoozed), cb.snooze_of(b2.waiting[0], b2.snoozes)]\n"
+            "b2.stop()\n"
+            "print(json.dumps(out))\n")
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        p = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(out, {
+            "menu": ["Remind me in 30 min", "Remind me in 1 h"],
+            "snoozed": [0, True, ["Snoozed (1)", "\u23f0 Fix the thing", "Bring back 1 snoozed chat now"]],
+            "restart": [0, 1],                                     # kept in the data folder
+            "back": [1, 0, None]})                                 # brought back by hand: no pop-up for it
 
     def test_snap_to_the_side_pulse_and_themes(self):
         area = (0, 0, 1000, 800)

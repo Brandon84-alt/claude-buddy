@@ -114,6 +114,10 @@ def bring_back_text(n: int) -> str:
     return f"Bring back {n} chat{'s' if n > 1 else ''} marked done"
 
 
+def wake_text(n: int) -> str:
+    return f"Bring back {n} snoozed chat{'s' if n > 1 else ''} now"
+
+
 def hide_dock_icon() -> bool:
     """macOS: no Dock icon for this menu-bar app (NSApplicationActivationPolicyAccessory,
     what LSUIElement does for a bundled app). Call once the QApplication exists."""
@@ -159,6 +163,8 @@ class ClaudeBuddy(QObject):
         self.colors: dict = {}                 # {computer label: tag colour}, this one's and the others'
         self.waiting: list = []                # this computer's and the others', oldest first
         self.hidden: list = []                 # waiting too, but marked done
+        self.snoozed: list = []                # waiting too, but snoozed for a while (cb.split_snoozed)
+        self.snoozes: dict = {}                # {id: newest snooze mark} (effective_snoozes)
         self.later: list = []                  # waiting, but pinned for later (and the chats under them)
         self.later_ids: set = set()            # the chats pinned, on any of the user's computers
         self.pins: dict = {}                   # {id: newest pin mark, on or off} (effective_pins)
@@ -265,6 +271,7 @@ class ClaudeBuddy(QObject):
                 self.timer.setInterval(int(max(5.0, st.poll_s) * 1000) if open_now else ASLEEP_POLL_MS)
                 if not open_now:
                     self.waiting, self.hidden, self.later, self.quiet, self.done_list = [], [], [], [], []
+                    self.snoozed = []
                     self.focus = None
                     self.current, self.remote_current = None, []
                     self.readcheck, self.read_problem, self.remote_read = cb.ReadCheck(), None, []
@@ -304,6 +311,8 @@ class ClaudeBuddy(QObject):
             done = cb.effective_done(marks)
             self.waiting, self.hidden = cb.split_done(everyone, done)
             self.done_list = cb.recently_done(self.hidden, done, now)
+            self.snoozes = cb.effective_snoozes(marks)
+            self.waiting, self.snoozed = cb.split_snoozed(self.waiting, self.snoozes, now)
             self.local_ids = {m.desktop_id for m in self.scanner.all}
             self.titles = {m.desktop_id: m.title for m in self.scanner.all if m.title}
             self._wake_opened(cb.effective_pins(marks), now)
@@ -317,7 +326,7 @@ class ClaudeBuddy(QObject):
             self.waiting, self.quiet = cb.split_quiet(self.waiting, now, st.quiet_after_days,
                                                       cb.back_times(self.pins, now), st.idle_quiet_after_h)
             self.waiting = sorted(self.waiting + back, key=lambda w: w.since_ms)
-            listed = {w.desktop_id for w in self.waiting + self.later + self.quiet + self.hidden}
+            listed = {w.desktop_id for w in self.waiting + self.later + self.quiet + self.hidden + self.snoozed}
             self.waiting = cb.fold_handed(self.waiting, listed)     # its work is shown where it went
             self.quiet = cb.fold_handed(self.quiet, listed)
             self.focus = cb.focus_excess(self.waiting, st.focus_limit)
@@ -342,6 +351,10 @@ class ClaudeBuddy(QObject):
                 if cb.remote_in_front(front):        # the Cloud PC's window: its own buddy shows them
                     viewing |= {w.desktop_id for w in shared}
                 mine = [w for w in self.waiting if w.source is None]
+                for w in self.waiting:               # a snooze just ended: it pops up at once
+                    m = cb.snooze_of(w, self.snoozes)
+                    if m is not None:
+                        self.reminders.snooze(w.desktop_id, m["until"])
                 due = self.reminders.due(self.waiting if st.remind_remote else mine, now, viewing=viewing)
             self.changed.emit(len(cb.actionable(self.waiting)))
             if due:
@@ -438,6 +451,27 @@ class ClaudeBuddy(QObject):
         cb.save_done(self.done_marks)
         self.tick()
 
+    def snooze(self, desktop_id: str, minutes: float):
+        """This chat off the list, the count and the pop-ups for `minutes`, on the turn it
+        waits on; back with a pop-up when the time is up, or as soon as the chat moves on.
+        Here and on the user's other computers, also after a restart."""
+        w = next((x for x in self.waiting if x.desktop_id == desktop_id), None)
+        if w is None:
+            return
+        now = now_ms()
+        cb.set_snooze(self.done_marks, w, now + int(minutes * cb.MIN), now)
+        cb.save_done(self.done_marks)
+        self.tick()
+
+    def wake(self, desktop_id: str | None = None):
+        """A snoozed chat (None: every one) back on the list now, on every computer."""
+        now = now_ms()
+        for w in self.snoozed:
+            if desktop_id is None or w.desktop_id == desktop_id:
+                cb.set_snooze(self.done_marks, w, now, now, back=True)
+        cb.save_done(self.done_marks)
+        self.tick()
+
     def undo_done(self, desktop_id: str):
         """One chat marked done back on the list (or the Desk), on every computer."""
         cb.undo_done(self.done_marks, desktop_id, now_ms())
@@ -510,7 +544,8 @@ class ClaudeBuddy(QObject):
 
     def project_list(self, now: int | None = None) -> list:
         """[cb.Project] for the Projects window, each chat with what the list shows of it."""
-        listed = {w.desktop_id: w for w in self.waiting + self.later + self.quiet if w.source is None}
+        listed = {w.desktop_id: w for w in self.waiting + self.later + self.quiet + self.snoozed
+                  if w.source is None}
         return cb.project_groups(self.scanner.all, self.work.folder, listed, now or now_ms())
 
     def on_message(self):
@@ -581,6 +616,14 @@ class ClaudeBuddy(QObject):
                 act = menu.addAction(text.replace("&", "&&"))
                 sid = w.to[0] if w.kind == cb.KIND_HANDED and w.to and not w.source else w.desktop_id
                 act.triggered.connect(lambda _=False, sid=sid: self.open(sid))
+        if self.snoozed:
+            menu.addSeparator()
+            menu.addAction(f"Snoozed ({len(self.snoozed)})").setEnabled(False)
+            for w in self.snoozed[:12]:
+                text = f"⏰ {cb.label(w, 48)}  ·  {cb.snooze_text(w, self.snoozes)}{cb.where(w)}"
+                act = menu.addAction(text.replace("&", "&&"))
+                act.triggered.connect(lambda _=False, sid=w.desktop_id: self.open(sid))
+            menu.addAction(wake_text(len(self.snoozed))).triggered.connect(lambda: self.wake())
         menu.addSeparator()
         menu.addAction(self.desk_line().replace("Desk", "Open the Desk", 1)).triggered.connect(self.open_desk)
         menu.addAction("Projects: your chats by folder").triggered.connect(self.open_projects)
@@ -722,10 +765,11 @@ def _age(r, size: float = 8) -> QLabel:
     return lab
 
 
-def head_lines(waiting, paused: bool = False, *, blind: bool = False) -> tuple:
+def head_lines(waiting, paused: bool = False, *, blind: bool = False, snoozed: int = 0) -> tuple:
     """The list's header in two lines: (headline, its colour, the small line under it).
     The headline is the most urgent count ('2 need you', in its dot's colour); the small
-    line, the others and 'reminders paused' ('1 to review · 1 working · 1 finished').
+    line, the others, the chats snoozed and 'reminders paused' ('1 to review · 1 working ·
+    1 snoozed').
     'Nothing waiting' when empty, 'Can't tell what waits' when it cannot read the chats (blind)."""
     counts = [(f"{PIN_MARK} " if kind == cb.KIND_DUE else "") + f"{n} {words}"
               for n, words, kind in cb.head_counts(waiting)]
@@ -734,7 +778,8 @@ def head_lines(waiting, paused: bool = False, *, blind: bool = False) -> tuple:
         headline, colour, rest = counts[0], DOT_COLOURS.get(kinds[0]) if kinds[0] in HEAD_KINDS else "", counts[1:]
     else:
         headline, colour, rest = ("Can't tell what waits", WARN_COLOUR, []) if blind else ("Nothing waiting", "", [])
-    return headline, colour, " · ".join(rest + (["reminders paused"] if paused else []))
+    return headline, colour, " · ".join(rest + ([f"{snoozed} snoozed"] if snoozed else [])
+                                        + (["reminders paused"] if paused else []))
 
 
 def _hairline() -> QFrame:
@@ -867,7 +912,12 @@ def _read_line(who: str | None, text: str, width: int, size: float = 8) -> QWidg
 
 def add_chat_actions(menu, buddy, sid: str):
     """A chat's right-click actions: pin it for later (or change its pin, or bring it back),
-    open the Desk; done."""
+    open the Desk; done. A chat that waits on you can be snoozed for a while first."""
+    w = next((x for x in buddy.waiting if x.desktop_id == sid), None)
+    if w is not None and w.kind in (cb.KIND_NEEDS_YOU, cb.KIND_REVIEW) and not w.read:
+        for minutes, text in cb.SNOOZE_CHOICES:
+            menu.addAction(text).triggered.connect(lambda _=False, m=minutes: buddy.snooze(sid, m))
+        menu.addSeparator()
     if buddy.is_set_aside(sid) or buddy.pins.get(sid, {}).get("on"):
         if sid in buddy.later_ids:
             menu.addAction("Change its pin…").triggered.connect(lambda: ask_pin(buddy, sid))
@@ -1678,6 +1728,8 @@ class ClaudePanel(QWidget):
             menu.addAction("Projects: your chats by folder").triggered.connect(self.buddy.open_projects)
         if self.buddy.hidden:
             menu.addAction(bring_back_text(len(self.buddy.hidden))).triggered.connect(self.buddy.bring_back)
+        if self.buddy.snoozed:
+            menu.addAction(wake_text(len(self.buddy.snoozed))).triggered.connect(lambda: self.buddy.wake())
         if not menu.isEmpty():
             menu.addSeparator()
         lock = menu.addAction("Lock position")
@@ -1854,7 +1906,8 @@ class ClaudePanel(QWidget):
         head = _Handle(self, tip)
         hl = QHBoxLayout(head)
         hl.setContentsMargins(8, 4, 8, 4)
-        headline, colour, small = head_lines(b.waiting, b.paused(), blind=bool(b.read_problem))
+        headline, colour, small = head_lines(b.waiting, b.paused(), blind=bool(b.read_problem),
+                                             snoozed=len(b.snoozed))
         self.head_text = headline + (" · " + small if small else "")
         self.head_dot = _HeadDot(colour or DOT_COLOURS[cb.KIND_FINISHED], self._glow)   # pulses (_alert_tick)
         if self.collapsed:                           # the pill: one line, the headline (and the client you are on)
@@ -2806,6 +2859,8 @@ class DockBar(QWidget):
             menu.addAction("Projects: your chats by folder").triggered.connect(self.buddy.open_projects)
         if self.buddy.hidden:
             menu.addAction(bring_back_text(len(self.buddy.hidden))).triggered.connect(self.buddy.bring_back)
+        if self.buddy.snoozed:
+            menu.addAction(wake_text(len(self.buddy.snoozed))).triggered.connect(lambda: self.buddy.wake())
         if not menu.isEmpty():
             menu.addSeparator()
         edge_menu = menu.addMenu("This screen's strip")

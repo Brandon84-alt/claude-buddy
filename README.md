@@ -87,10 +87,11 @@ anywhere. It comes and goes with the Claude app: nothing on screen while Claude 
   the list, the count and the pop-ups. It comes back only if Claude writes something new in
   that chat. To undo, right-click the list, or open the tray icon menu, then pick
   "Bring back N chats marked done".
-- **Right-click a chat** for "Pin for later…", "Done", and "Open the Desk". **Right-click
-  the list** for "Open the Desk", "Projects", "Bring back", "Lock position", "Back to the
-  top-right corner", "Colours", "List style", "Hide the list", and "Pause reminders for
-  1 hour" (with one list across your computers, "Chats from" too).
+- **Right-click a chat** for "Remind me in 30 min" or "in 1 h" (see "Snooze one chat"),
+  "Pin for later…", "Done", and "Open the Desk". **Right-click the list** for "Open the
+  Desk", "Projects", "Bring back", "Lock position", "Back to the top-right corner",
+  "Colours", "List style", "Hide the list", and "Pause reminders for 1 hour" (with one list
+  across your computers, "Chats from" too).
 - **Which version?** The last line of every right-click menu (the list, the docked strip,
   the tray or menu bar icon): "Claude Buddy 1.18.0 · up to date (checked 18:35)", or what
   stopped the last update check. Also at the bottom of the Desk.
@@ -105,8 +106,18 @@ anywhere. It comes and goes with the Claude app: nothing on screen while Claude 
   once every 8 seconds while it stays so.
 - **Pop-ups**: the first one 5 minutes after a chat starts waiting, then every 20 minutes,
   4 at most per turn. They stop while you are looking at that chat.
+- **Snooze one chat.** Right-click a chat that waits on you, then "Remind me in 30 min" or
+  "Remind me in 1 h". It leaves the list, the count and the pop-ups until then, and the
+  header's small line says "1 snoozed". When the time is up it comes back, with a pop-up at
+  once (even past the usual 4 pop-ups or 12 hours: you asked for it). The snooze holds the
+  turn it waits on: when the chat moves on (you answer it, or Claude writes again), it is
+  back at once with its new state; opening it without answering keeps it snoozed. The tray
+  icon menu lists the snoozed chats with when they come back; "Bring back N snoozed chats
+  now" there or in the list's right-click menu ends it early, with no pop-up. A restart keeps
+  it, and with one list across your computers the chat is snoozed on all of them.
 - **Pause reminders for 1 hour** (right-click the list, or the tray icon menu): no pop-up, no
-  pulse, no sweep until it ends or you pick "Resume reminders".
+  pulse, no sweep for any chat until it ends or you pick "Resume reminders". The chats stay
+  in the list. To set one chat aside for days, pin it for later (see "The Desk").
 
 ### Where it sits
 
@@ -362,7 +373,8 @@ folder that both computers sync, and reads the other's.
 - On the Mac, the list also shows the Cloud PC's chats, marked "Cloud PC". A click brings
   the Windows App to the front, where the Cloud PC's own list opens the chat.
 - Windows lists only its own chats by default, because it cannot open a Mac chat.
-- A chat marked done (✓) on one computer is hidden on the other one too.
+- A chat marked done (✓) on one computer is hidden on the other one too, and a chat snoozed
+  on one is snoozed on the other.
 - Every chat shows the computer it runs on: a tag with its name and a coloured edge. Default
   colours: Cloud PC green, Mac violet, any other computer one picked from its name. A
   computer can choose its own (`"color": "#rrggbb"`); the others then use it too.
@@ -548,7 +560,7 @@ python "$env:LOCALAPPDATA\TimeTracker\claude_buddy\claude_buddy_tray.py" --check
 - It reads the Claude app's session files and never writes to them.
 - It writes only its own small files in its data folder: settings; the list's place, style
   and colour theme, and how many chats usually wait for you (one number); chats marked done
-  (ids and times) and pinned for later (with your notes); a lock file; and a log of versions
+  or snoozed (ids and times) and pinned for later (with your notes); a lock file; and a log of versions
   taken, of polls that failed (where in the code, never a title or a message) and of when it
   could not read Claude's chats (which sign, never a title).
 - For the Projects tab, it reads the end of each recent chat's transcript (512 KB, then
