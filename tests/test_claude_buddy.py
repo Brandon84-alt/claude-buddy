@@ -3038,7 +3038,9 @@ class ControllerTest(TempEnv, unittest.TestCase):
         with open(os.path.join(shared, "Sams-MacBook.json"), "w", encoding="utf-8") as f:
             json.dump({"machine": "Sams-MacBook", "label": "Mac", "color": "#ff00aa", "updated_ms": self.now,
                        "waiting": [{"id": "local_mac1", "kind": cb.KIND_REVIEW, "since_ms": self.now - MIN,
-                                    "title": "Mac chat", "ask": None}]}, f)
+                                    "title": "Mac chat", "ask": None},
+                                   {"id": "local_mac2", "kind": cb.KIND_NEEDS_YOU, "since_ms": self.now - 2 * MIN,
+                                    "title": "Its side chat", "ask": None, "path": [["local_mac1", "Mac chat"]]}]}, f)
         script = (
             "import json, sys\n"
             f"sys.path.insert(0, {_SRC!r})\n"
@@ -3067,7 +3069,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "mine = json.load(open(os.path.join(cb.load_settings().sync_dir, 'CPC-TEST.json'), encoding='utf-8'))\n"
             "head_tag = next(l for l in p.head.findChildren(cbq.QLabel) if l.objectName() == 'tag')\n"
             "out['teal'] = [cb.load_panel_state()['color'], mine['color'], 'teal' if '#2dd4bf' in head_tag.styleSheet() else '',\n"
-            "               p.rows[1].styleSheet()]\n"
+            "               p.rows[2].styleSheet()]\n"
             "b.stop()\n"
             "print(json.dumps(out))\n")
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
@@ -3075,9 +3077,10 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         out = json.loads(p.stdout.strip().splitlines()[-1])
         self.assertEqual(out["head_tags"], ["Cloud PC"])                   # the list is on the Cloud PC
-        self.assertEqual(out["row_tags"], [[], []])                        # the chats: only a coloured bar
+        self.assertEqual(out["row_tags"], [["Mac"], ["Mac"], []])          # the other computer's chats: named
         self.assertIn("border-left: 3px solid #ff00aa", out["edges"][0])   # newest first: the Mac's, its colour
-        self.assertIn("border-left: 3px solid #34d399", out["edges"][1])
+        self.assertIn("transparent", out["edges"][1])                      # its side chat: the tag, no bar
+        self.assertIn("border-left: 3px solid #34d399", out["edges"][2])   # this computer's: a bar, no tag
         self.assertEqual(out["palette"][:2] + out["palette"][-1:], ["Green", "Violet", "Other colour…"])
         self.assertEqual(out["teal"][:3], ["#2dd4bf", "#2dd4bf", "teal"])  # kept, shared, shown
         self.assertIn("border-left: 3px solid #2dd4bf", out["teal"][3])    # this computer's chats too

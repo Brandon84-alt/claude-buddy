@@ -2346,7 +2346,12 @@ class ClaudePanel(QWidget):
                 rl = QHBoxLayout(row)
                 rl.setContentsMargins(8, 2, 4, 1)
                 row.setStyleSheet(_bar(r))
-                rl.addWidget(_elided(_label("", name="more", size=8), r.title, text_w + 40 - indent), 1)
+                room = text_w + 40 - indent
+                if r.source:                         # on another computer: its name, in its colour
+                    tag = self._computer_tag(r)
+                    rl.addWidget(tag)
+                    room -= tag.sizeHint().width() + 6
+                rl.addWidget(_elided(_label("", name="more", size=8), r.title, room), 1)
                 row.clicked.connect(lambda sid=r.desktop_id: self.buddy.open(sid))
                 lay.addWidget(_indented(row, indent))
                 continue
@@ -2362,7 +2367,16 @@ class ClaudePanel(QWidget):
             col = QVBoxLayout()
             col.setSpacing(1)
             width = text_w - indent - (12 if r.depth else 0)
-            col.addWidget(_elided(_label("", name="stale" if r.stale else "", bold=True), r.title, width))
+            if r.source:                             # on another computer: its name before the title
+                top = QHBoxLayout()
+                top.setSpacing(6)
+                tag = self._computer_tag(r)
+                top.addWidget(tag)
+                top.addWidget(_elided(_label("", name="stale" if r.stale else "", bold=True), r.title,
+                                      width - tag.sizeHint().width() - 6), 1)
+                col.addLayout(top)
+            else:
+                col.addWidget(_elided(_label("", name="stale" if r.stale else "", bold=True), r.title, width))
             row.setStyleSheet(_bar(r))               # its computer: a coloured bar on the tree's top chat
             if r.client:                             # its client, as a tag before the ask
                 line = QHBoxLayout()
@@ -2391,6 +2405,10 @@ class ClaudePanel(QWidget):
             row.clicked.connect(lambda sid=_target(r): self.buddy.open(sid))
             lay.addWidget(_indented(row, indent))
             self.rows.append(row)
+
+    def _computer_tag(self, r) -> QLabel:
+        """The other computer a row's chat runs on, as a small tag in that computer's colour."""
+        return _tag(r.source, r.color or self.buddy.colors.get(r.source) or cb.computer_color(r.source))
 
     def _where(self) -> tuple:
         """(screen, anchor): the screen it was dropped on, or the primary screen and the
