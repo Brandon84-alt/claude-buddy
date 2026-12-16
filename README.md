@@ -47,6 +47,19 @@ anywhere. It comes and goes with the Claude app: nothing on screen while Claude 
   - Under the title: the one-line ask written by the Claude app. On the right: how long it
     has been waiting since Claude's last message (`12 min`, `15h 05m`, `2 d`); hover the
     chat for the clock time ("Waiting since 14:32").
+  - **Claude's own question.** When a chat that needs you asked a question (a question card,
+    a plan to approve, or the question in its next-step box), the list shows that question
+    instead, on up to two lines, with the answers it offers as small grey tags under it
+    ("CSV", "Excel", "Both"). You see whether it's a quick yes or needs thought before you
+    switch. Click the chat to answer in Claude. Read from the end of that chat's transcript on
+    this computer, and kept like the titles: in memory, and in the sync file when you share
+    titles. "Show Claude's question" in Settings turns it off.
+  - **Looks stuck**: a ⚠ in amber for a chat whose turn still runs but has written nothing
+    for 20 minutes (2 hours while a helper or a background job runs), or whose last 3 tool
+    calls failed with the same error. It counts as waiting on you ("1 looks stuck" in the
+    header), with its pop-ups, so you find out before you come back to nothing done. A turn
+    silent for more than a day is left alone. "Mark a chat stuck after" in Settings sets the
+    20 minutes (0: never).
   - A chat started from another one (a side chat) shows under it, indented, like in the
     Claude app's sidebar. The chat it came from shows as a grey line if it is not waiting
     itself; click it to open it.
@@ -120,8 +133,20 @@ anywhere. It comes and goes with the Claude app: nothing on screen while Claude 
   icon menu lists the snoozed chats with when they come back; "Bring back N snoozed chats
   now" there or in the list's right-click menu ends it early, with no pop-up. A restart keeps
   it, and with one list across your computers the chat is snoozed on all of them.
+- **Your phone, when you are away** (off until you set it up, in Settings, "Your phone"): when
+  a chat has waited 10 minutes and none of your computers had keyboard or mouse input for
+  10 minutes, one message goes to your phone, once per waiting turn. Give it a web address:
+  - a **Teams workflow** (Power Automate, "Post to a chat when a webhook request is
+    received"): the message names the chats and their questions; it stays in your
+    Microsoft 365;
+  - or an **ntfy** topic (`https://ntfy.sh/your-topic`, with the ntfy app on your phone):
+    only how many chats wait, never a title, since chat titles often carry client names.
+
+  "Send a test" checks the address. With one list across your computers, each computer
+  tells your phone about its own chats, and you count as away only when every one of them is
+  idle. Nothing goes while reminders are paused.
 - **Pause reminders for 1 hour** (right-click the list, or the tray icon menu): no pop-up, no
-  pulse, no sweep for any chat until it ends or you pick "Resume reminders". The chats stay
+  pulse, no sweep, no phone message for any chat until it ends or you pick "Resume reminders". The chats stay
   in the list. To set one chat aside for days, pin it for later (see "The Desk").
 
 ### Where it sits
@@ -472,8 +497,9 @@ and noted once in `claude_buddy_update.log`. `time_log: false` turns it off.
 
 **The list's Settings tab** (the ⚙ next to Waiting and Projects, or "Settings…" in any
 right-click menu) covers what most people change: colours, where the list sits, the reminders,
-finished and working chats, when untouched chats move to the Desk, the shared folder and what
-it shares, and the time log's folders and ticket pattern (with a box to try the pattern on a
+finished and working chats, Claude's questions, when a chat counts as stuck, when untouched
+chats move to the Desk, the shared folder and what it shares, the phone address, and the time
+log's folders and ticket pattern (with a box to try the pattern on a
 ticket number; a pattern that doesn't read is never saved). Each change is written to
 `claude_buddy.json` and used at once. "Open the settings file" opens the file itself. While
 the tab is open, the list can take the keyboard (to type in its boxes) and stays out in "On the
@@ -516,7 +542,11 @@ After editing the file by hand, restart Claude Buddy:
   "time_log": true,
   "time_log_dir": "",
   "time_log_folders": "",
-  "time_log_tickets": ""
+  "time_log_tickets": "",
+  "show_questions": true,
+  "stuck_after_min": 20,
+  "phone_url": "",
+  "phone_after_min": 10
 }
 ```
 
@@ -560,6 +590,12 @@ After editing the file by hand, restart Claude Buddy:
   one, besides the folders under `Clients\`, separated by `;` (`"Team handbook; Admin"`).
 - `time_log_tickets`: your ticket numbers' pattern, a regular expression whose whole match
   is the number (`"TICKET-\\d+"` in the JSON for `TICKET-1042`). Empty: no tickets in the log.
+- `show_questions: false` shows the Claude app's one-line ask instead of Claude's question
+  and its answers.
+- `stuck_after_min`: a running chat with nothing new this long "looks stuck" (0: never).
+- `phone_url`: where the phone message goes when you are away (a Teams workflow or an ntfy
+  topic; empty: off). Keep it to yourself: anyone with it can post to you.
+  `phone_after_min`: how long a chat waits, and how long every computer stays idle, first.
 
 The colour theme, the list's place and its style are not in this file: the list's menus
 set them, and each computer keeps its own.
@@ -589,7 +625,12 @@ python "$env:LOCALAPPDATA\TimeTracker\claude_buddy\claude_buddy_tray.py" --check
   under `Clients\` (and those of `time_log_folders`), ticket numbers (only with
   `time_log_tickets`) and tool kinds: never a title, an ask or a prompt.
 - Chat titles and asks stay in memory. They are written only to the optional sync file, and
-  a pinned chat's title next to its pin.
+  a pinned chat's title next to its pin. Claude's questions and their answers are kept the
+  same way as the titles (not in the sync file when `sync_titles` is off).
+- The phone message (only when you set `phone_url`) goes to that address alone: chat titles
+  and questions only to a Teams workflow, to any other address only how many chats wait. The
+  shared file holds when each computer last had input (a time, nothing else), so the others
+  know whether you are away.
 - Careful during a screen share: the list and the pop-ups show your chat titles. Hide the
   list and pause reminders first (right-click the list).
 

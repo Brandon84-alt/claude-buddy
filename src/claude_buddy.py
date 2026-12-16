@@ -31,6 +31,8 @@ import subprocess
 import sys
 import time
 import traceback
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
@@ -42,11 +44,13 @@ KIND_REVIEW = "review"
 KIND_FINISHED = "finished"                  # done, and not opened since: listed in grey, never popped up
 STATUS_KINDS = {"blocked": KIND_NEEDS_YOU, "review_ready": KIND_REVIEW, "completed": KIND_FINISHED}
 KIND_DUE = "due"                            # a pinned chat whose wake-up time came: back in the list
-ACTIONABLE = (KIND_NEEDS_YOU, KIND_REVIEW, KIND_DUE)   # what the count, the badge and the reminders are about
+KIND_STUCK = "stuck"                        # a turn still running, yet nothing new for a while, or one error again and again
+ACTIONABLE = (KIND_NEEDS_YOU, KIND_REVIEW, KIND_DUE, KIND_STUCK)   # what the count, the badge and the reminders are about
+NEEDS_KINDS = (KIND_NEEDS_YOU, KIND_DUE, KIND_STUCK)   # counted as "needs you" (a project's count, the header's colour)
 KIND_GROUP = "group"                        # a panel row only: the chat a waiting one was started from
 KIND_HANDED = "handed"                      # its last turn passed the work to another chat: listed dim, never counted
 KIND_WORKING = "working"                    # a turn running now (list_working: every one, else where a handed chat's work went)
-SHARED_KINDS = (KIND_NEEDS_YOU, KIND_REVIEW, KIND_FINISHED, KIND_HANDED, KIND_WORKING)
+SHARED_KINDS = (KIND_NEEDS_YOU, KIND_REVIEW, KIND_FINISHED, KIND_HANDED, KIND_WORKING, KIND_STUCK)
 SETTINGS_FILE = "claude_buddy.json"
 LOCK_FILE = "claude_buddy.lock"             # held by the one process that pops reminders
 CLAIM_FILE = "claude_buddy.integrated"      # touched by the tracker on every poll while it reminds
@@ -142,6 +146,8 @@ class Waiting:
                                  # state "working", KIND_NEEDS_YOU, KIND_REVIEW or "quiet"
     activity: str | None = None  # KIND_WORKING: what it is doing (an ACTIVITIES key), None: unknown
     read: bool = False           # KIND_REVIEW, opened since its turn ended: listed dim, never counted or popped up
+    question: str | None = None  # the question Claude asked in its latest turn (chat_question), memory only
+    choices: tuple = ()          # ... and the answers it offered, memory only
 
 
 @dataclass(frozen=True)
@@ -366,6 +372,35 @@ def _interrupted(blocks, content) -> bool:
     return any(isinstance(t, str) and t.startswith("[Request interrupted") for t in texts)
 
 
+def _tail_lines(path: str, tail: int) -> list | None:
+    """The last `tail` bytes of a transcript, as lines (a line cut at the start left out);
+    None when it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            start = max(0, os.path.getsize(path) - tail)
+            f.seek(start)
+            return f.read().splitlines()[1 if start else 0:]
+    except OSError:
+        return None
+
+
+def _entries(lines):
+    """The parsed transcript lines of the main chat (no helper's), newest first."""
+    for raw in reversed(lines):
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and not e.get("isSidechain"):
+            yield e
+
+
+def _blocks(e: dict) -> list:
+    msg = e.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    return [c for c in content if isinstance(c, dict)] if isinstance(content, list) else []
+
+
 def chat_activity(path: str, tail: int = 65536) -> str | None:
     """What a chat whose turn looks running is doing, from the end of its transcript: the
     kind of the latest tool call without a result yet, else "think" (it is reading a result
@@ -373,12 +408,8 @@ def chat_activity(path: str, tail: int = 65536) -> str | None:
     over and its next-step box asked a question. ENDED: the last message ended the turn (or
     the Stop hooks ran: older Claude apps end a turn on the box itself), or the user stopped
     it (no summary written yet, or none coming). None when unreadable. Never raises."""
-    try:
-        with open(path, "rb") as f:
-            start = max(0, os.path.getsize(path) - tail)
-            f.seek(start)
-            lines = f.read().splitlines()[1 if start else 0:]   # from the middle: its first line is cut
-    except OSError:
+    lines = _tail_lines(path, tail)
+    if lines is None:
         return None
     answered, saw, over = set(), False, False
     for raw in reversed(lines):
@@ -440,6 +471,137 @@ def _box_ask(blocks) -> bool | None:
     return isinstance(ask, str) and bool(ask.strip())
 
 
+QUESTION_MAX = 200                                      # a question longer than this is cut
+CHOICE_MAX = 40                                         # ... an answer's words
+CHOICES_MAX = 6                                         # ... the answers kept
+BOX_ACTIONS = {"commit": "Commit", "create_pr": "Create PR", "merge": "Merge", "verify": "Check it",
+               "fix_ci": "Fix CI", "address_comments": "Address comments", "resolve_conflicts": "Resolve conflicts",
+               "archive": "Archive", "new_session": "New session"}
+
+
+def _cut(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _card_question(args) -> tuple | None:
+    """(question, answers) of a question card: its first question and that question's options."""
+    qs = [q for q in (args.get("questions") or []) if isinstance(q, dict) and isinstance(q.get("question"), str)] \
+        if isinstance(args, dict) else []
+    if not qs:
+        return None
+    text = _cut(qs[0]["question"], QUESTION_MAX)
+    if len(qs) > 1:
+        text += f" (+{len(qs) - 1} more question{'s' if len(qs) > 2 else ''})"
+    options = qs[0].get("options") if isinstance(qs[0].get("options"), list) else []
+    labels = [_cut(o["label"], CHOICE_MAX) for o in options if isinstance(o, dict) and isinstance(o.get("label"), str)]
+    return text, tuple(labels[:CHOICES_MAX])
+
+
+def _box_question(args) -> tuple | None:
+    """(question, answers) of the next-step box: its "ask" and its buttons; None without an ask."""
+    ask = args.get("ask") if isinstance(args, dict) else None
+    if not isinstance(ask, str) or not ask.strip():
+        return None
+    labels = []
+    for a in args.get("actions") or [] if isinstance(args.get("actions"), list) else []:
+        if not isinstance(a, dict):
+            continue
+        words = BOX_ACTIONS.get(a.get("action")) if a.get("action") else a.get("label")
+        if isinstance(words, str) and words.strip():
+            labels.append(_cut(words, CHOICE_MAX))
+    return _cut(ask, QUESTION_MAX), tuple(labels[:CHOICES_MAX])
+
+
+def chat_question(path: str, tail: int = 262144) -> tuple | None:
+    """(question, answers) Claude asked in the latest turn of a chat, from the end of its
+    transcript: a question card still waiting for an answer (its first question and that
+    question's options), a plan waiting for approval, or the question of the next-step box
+    and its buttons. None when that turn asked none, or it cannot be read. Never raises."""
+    lines = _tail_lines(path, tail)
+    if lines is None:
+        return None
+    answered = set()
+    for e in _entries(lines):
+        blocks = _blocks(e)
+        if e.get("type") == "user":
+            results = [c.get("tool_use_id") for c in blocks if c.get("type") == "tool_result"]
+            if not results:
+                return None                          # the turn's first message: it asked nothing
+            answered.update(results)
+        elif e.get("type") == "assistant":
+            for c in reversed([c for c in blocks if c.get("type") == "tool_use"]):
+                name, args = c.get("name"), c.get("input")
+                if name == "AskUserQuestion" and c.get("id") not in answered:
+                    return _card_question(args)
+                if name == "ExitPlanMode" and c.get("id") not in answered:
+                    plan = args.get("plan") if isinstance(args, dict) and isinstance(args.get("plan"), str) else ""
+                    first = next((ln.strip("# ").strip() for ln in plan.splitlines() if ln.strip("# ").strip()), "")
+                    return _cut(f"Approve the plan: {first}" if first else "Approve the plan?", QUESTION_MAX), ()
+                if name == BOX_TOOL:
+                    return _box_question(args)       # the box ends the turn: its question, or none
+    return None
+
+
+STUCK_ERRORS = 3                # the same error this many times in a row: the chat looks stuck
+
+
+def _result_text(c: dict) -> str:
+    content = c.get("content")
+    if isinstance(content, list):
+        content = " ".join(x.get("text", "") for x in content if isinstance(x, dict) and isinstance(x.get("text"), str))
+    return re.sub(r"\d+", "#", " ".join(content.split()))[:300] if isinstance(content, str) else ""
+
+
+def same_errors(path: str, tail: int = 65536) -> int:
+    """How many of the latest tool results of a chat's current turn failed with the same
+    error (digits aside), in a row; 0 when the latest one did not fail. Never raises."""
+    lines = _tail_lines(path, tail)
+    first, n = None, 0
+    for e in _entries(lines or []):
+        if e.get("type") != "user":
+            continue
+        results = [c for c in _blocks(e) if c.get("type") == "tool_result"]
+        if not results:
+            break                                    # the turn's first message
+        for c in reversed(results):
+            text = _result_text(c)
+            if c.get("is_error") is not True or (first is not None and text != first):
+                return n
+            first, n = text, n + 1
+    return n
+
+
+def with_questions(waiting, sessions, *, find=find_transcript, read=chat_question, mtime=None,
+                   cache: dict | None = None) -> list:
+    """These waiting chats, each one of this computer that needs an answer with the question
+    Claude asked and its answers (chat_question). `cache` (a dict kept from one call to the
+    next: {path: (mtime, question)}): each transcript read again only once it changed."""
+    mtime = mtime or _mtime_ms
+    cli = {s.desktop_id: s.cli_id for s in sessions if s.cli_id}
+    out, looked = [], set()
+    for w in waiting:
+        path = find(cli[w.desktop_id]) if w.kind == KIND_NEEDS_YOU and w.source is None \
+            and w.desktop_id in cli else None
+        if path:
+            looked.add(path)
+            written = mtime(path)
+            hit = cache.get(path) if cache is not None else None
+            if hit is not None and hit[0] == written:
+                q = hit[1]
+            else:
+                q = read(path)
+                if cache is not None:
+                    cache[path] = (written, q)
+            if q:
+                w = replace(w, question=q[0], choices=tuple(q[1]))
+        out.append(w)
+    if cache is not None:
+        for path in set(cache) - looked:
+            del cache[path]
+    return out
+
+
 def _mtime_ms(path: str) -> int:
     try:
         return int(os.path.getmtime(path) * 1000)
@@ -447,8 +609,14 @@ def _mtime_ms(path: str) -> int:
         return 0
 
 
+STUCK_MAX_MS = 24 * H          # silent longer than this: an old turn left hanging, not one to flag
+STUCK_QUIET = "Nothing new in it for a while"
+STUCK_COMMAND = "A command runs long, or waits for your OK"
+STUCK_REPEAT = "The same error {} times in a row"
+
+
 def with_transcripts(sessions, now_ms: int, *, find=find_transcript, read=chat_activity, mtime=_mtime_ms,
-                     looks: dict | None = None, old_ms: int = 0) -> list:
+                     looks: dict | None = None, old_ms: int = 0, stuck_ms: int = 0, errors=same_errors) -> list:
     """Each chat whose turn looks running, checked against the end of its transcript (Claude
     writes it at every step, the session file now and then): a turn that ended or was
     stopped is not running; one waiting on a question card needs the user; one still going
@@ -456,7 +624,10 @@ def with_transcripts(sessions, now_ms: int, *, find=find_transcript, read=chat_a
     what it is doing (`doing`). Others as they are. Chats active within LIVE_LOOK_MS; with
     `looks` (a dict kept from one call to the next: {path: (mtime, kind)}, each transcript
     read again only once it changed), also those up to `old_ms` old: a turn that ended
-    without a summary otherwise stays "running", on no list, forever. Never raises."""
+    without a summary otherwise stays "running", on no list, forever. With stuck_ms, a
+    running turn that wrote nothing for that long (up to STUCK_MAX_MS; a helper or a long
+    job: LONG_CALL_MS at least), or whose latest STUCK_ERRORS results failed the same way,
+    waits on the user as KIND_STUCK. Never raises."""
     out, looked = [], set()
     for s in sessions:
         age = now_ms - s.activity_ms
@@ -464,12 +635,13 @@ def with_transcripts(sessions, now_ms: int, *, find=find_transcript, read=chat_a
             path = find(s.cli_id)
             written = mtime(path) if path else 0
             hit = looks.get(path) if looks is not None and path else None
-            if hit is not None and hit[0] == written:
-                kind = hit[1]
+            if hit is not None and hit[0] == written and len(hit) == 3:
+                kind, errs = hit[1], hit[2]
             else:
                 kind = read(path) if path else None
+                errs = errors(path) if stuck_ms and path and kind not in (None, ENDED, ASKING) else 0
                 if looks is not None and path:
-                    looks[path] = (written, kind)
+                    looks[path] = (written, kind, errs)
             looked.add(path)
             if kind == ENDED:
                 s = replace(s, running=False)
@@ -478,7 +650,17 @@ def with_transcripts(sessions, now_ms: int, *, find=find_transcript, read=chat_a
                     s.desktop_id, s.title, s.cwd, KIND_NEEDS_YOU, max(s.activity_ms, written),
                     "Claude asked you a question in this chat"))
             elif kind is not None:
-                s = replace(s, activity_ms=max(s.activity_ms, written), doing=kind if kind in ACTIVITIES else None)
+                last = max(s.activity_ms, written)
+                s = replace(s, activity_ms=last, doing=kind if kind in ACTIVITIES else None)
+                quiet = now_ms - last
+                why = None
+                if stuck_ms and errs >= STUCK_ERRORS:
+                    why = STUCK_REPEAT.format(errs)
+                elif stuck_ms and quiet <= STUCK_MAX_MS and quiet >= (
+                        max(stuck_ms, LONG_CALL_MS) if kind in ("wait", "agents") else stuck_ms):
+                    why = STUCK_COMMAND if kind in ("build", "shell") else STUCK_QUIET
+                if why:
+                    s = replace(s, running=False, waiting=Waiting(s.desktop_id, s.title, s.cwd, KIND_STUCK, last, why))
         out.append(s)
     if looks is not None:
         for path in set(looks) - looked:             # chats no longer running: forget them
@@ -818,12 +1000,14 @@ def toast_text(due, now_ms: int) -> tuple:
     """(head, body) of the reminder for these due sessions."""
     if len(due) == 1:
         w = due[0]
-        head = {KIND_NEEDS_YOU: "Claude is waiting on you", KIND_DUE: "Back from your Desk"}.get(
-            w.kind, "Claude: ready for your review")
+        head = {KIND_NEEDS_YOU: "Claude is waiting on you", KIND_DUE: "Back from your Desk",
+                KIND_STUCK: "A Claude chat looks stuck"}.get(w.kind, "Claude: ready for your review")
         body = f"{label(w)} · {age_text(now_ms - w.since_ms)}{where(w)}"
-        if w.needs_action:
-            ask = w.needs_action
+        ask = w.question or w.needs_action
+        if ask:
             body += "\n" + (ask if len(ask) <= 160 else ask[:159] + "…")
+        if w.question and w.choices:
+            body += "\n" + _cut(" · ".join(w.choices), 120)
     else:
         head = f"{len(due)} Claude chats are waiting on you"
         body = "\n".join(f"• {label(w, 48)} ({age_text(now_ms - w.since_ms)}{where(w)})" for w in due[:4])
@@ -852,6 +1036,7 @@ class PanelRow:
     pinned: bool = False         # a Desk pin in the unfolded list: `age` is its day, `detail` its note
     fresh: str = "old"           # freshness(): how its waiting time is drawn
     hot: bool = True             # its chat tree has something for you: its computer's bar lights up
+    choices: tuple = ()          # the answers Claude offered with its question (`detail`)
 
 
 HANDED_STATE = {"working": "working now", KIND_NEEDS_YOU: "needs you there", KIND_REVIEW: "to review there",
@@ -860,13 +1045,14 @@ HANDED_STATE = {"working": "working now", KIND_NEEDS_YOU: "needs you there", KIN
 
 def head_counts(waiting) -> list:
     """[(count, words, kind)] for the list's header, the urgent ones first:
-    (2, "need you", KIND_NEEDS_YOU), (1, "to review", KIND_REVIEW), (1, "back", KIND_DUE),
+    (2, "need you", KIND_NEEDS_YOU), (1, "looks stuck", KIND_STUCK), (1, "to review", KIND_REVIEW), (1, "back", KIND_DUE),
     (1, "working", KIND_WORKING), (2, "finished", KIND_FINISHED); empty when nothing waits."""
-    n = {k: 0 for k in (KIND_NEEDS_YOU, KIND_REVIEW, KIND_DUE, KIND_WORKING, KIND_FINISHED)}
+    n = {k: 0 for k in (KIND_NEEDS_YOU, KIND_STUCK, KIND_REVIEW, KIND_DUE, KIND_WORKING, KIND_FINISHED)}
     for w in waiting:
         if w.kind in n and not (w.kind == KIND_REVIEW and w.read):
             n[w.kind] += 1
-    words = {KIND_NEEDS_YOU: "needs you" if n[KIND_NEEDS_YOU] == 1 else "need you", KIND_REVIEW: "to review",
+    words = {KIND_NEEDS_YOU: "needs you" if n[KIND_NEEDS_YOU] == 1 else "need you",
+             KIND_STUCK: "looks stuck" if n[KIND_STUCK] == 1 else "look stuck", KIND_REVIEW: "to review",
              KIND_DUE: "back", KIND_WORKING: "working", KIND_FINISHED: "finished"}
     return [(c, words[k], k) for k, c in n.items() if c]
 
@@ -878,9 +1064,11 @@ def panel_head(waiting, paused: bool = False) -> str:
     need = sum(1 for w in waiting if w.kind == KIND_NEEDS_YOU)
     review = sum(1 for w in waiting if w.kind == KIND_REVIEW and not w.read)
     due = sum(1 for w in waiting if w.kind == KIND_DUE)
+    stuck = sum(1 for w in waiting if w.kind == KIND_STUCK)
     busy = sum(1 for w in waiting if w.kind == KIND_WORKING)
     finished = sum(1 for w in waiting if w.kind == KIND_FINISHED)
     parts = ([f"{need} need{'s' if need == 1 else ''} you"] if need else []) + \
+            ([f"{stuck} look{'s' if stuck == 1 else ''} stuck"] if stuck else []) + \
             ([f"{review} to review"] if review else []) + ([f"{due} back from Desk"] if due else [])
     text = ", ".join(parts) or ("" if finished or busy else "nothing waiting")
     for n, what in ((busy, "working"), (finished, "finished")):
@@ -973,7 +1161,8 @@ def panel_rows(waiting, now_ms: int, *, stale_after_h: float = 12, limit: int = 
             elif w.read:
                 detail = "Read · ✓ when you are done with it"
             else:
-                detail = w.needs_action or {KIND_NEEDS_YOU: "Waiting for your answer",
+                detail = w.question or w.needs_action or {KIND_NEEDS_YOU: "Waiting for your answer",
+                                            KIND_STUCK: "Looks stuck",
                                             KIND_REVIEW: "Ready for your review",
                                             KIND_FINISHED: "Finished, not opened yet",
                                             KIND_WORKING: "Working now",
@@ -986,7 +1175,8 @@ def panel_rows(waiting, now_ms: int, *, stale_after_h: float = 12, limit: int = 
                                  w.kind in (KIND_FINISHED, KIND_HANDED) or w.read or waited > stale_after_h * H,
                                  w.source, computer, color, depth, w.client, since_text(w.since_ms, now_ms),
                                  w.to[0] if w.kind == KIND_HANDED and w.to else None, w.activity, w.read,
-                                 fresh=freshness(w.kind, w.read, waited), hot=hot))
+                                 fresh=freshness(w.kind, w.read, waited), hot=hot,
+                                 choices=w.choices if w.question and w.kind == KIND_NEEDS_YOU else ()))
             shown += 1
     return rows, max(0, len(waiting) - shown)
 
@@ -1739,17 +1929,21 @@ class StatusShare:
         self._written = 0
 
     def publish(self, local, now_ms: int, done: dict | None = None, status: dict | None = None,
-                current: dict | None = None) -> bool:
+                current: dict | None = None, input_ms: int | None = None) -> bool:
         """`done`: this computer's done marks, so the others hide those chats too.
         `status`: {"update": why, "problems": [...]}, so --check on the others shows why
         this one did not update (no titles in it). `current`: shared_current() of this
-        computer (client, app, status); its time alone never forces a rewrite."""
+        computer (client, app, status); its time alone never forces a rewrite. `input_ms`:
+        when it last had keyboard or mouse input (the phone alert: away from every computer);
+        written with the rest, never a reason to rewrite."""
         items = [{"id": w.desktop_id, "kind": w.kind, "since_ms": w.since_ms, "turn": w.turn,
                   "title": w.title if self.titles else None,
                   "ask": w.needs_action if self.titles else None, "client": w.client,
                   "path": [[i, t if self.titles else None] for i, t in w.path],
                   "to": [w.to[0], w.to[1] if self.titles else None, w.to[2]] if w.to else None,
-                  "activity": w.activity, "read": w.read}
+                  "activity": w.activity, "read": w.read,
+                  "question": w.question if self.titles else None,
+                  "choices": list(w.choices) if self.titles else []}
                  for w in local if w.source is None]
         done = done or _done_state(None)
         if not self.titles:                      # the pins' titles and notes stay on this computer
@@ -1766,7 +1960,7 @@ class StatusShare:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"machine": self.machine, "label": self.label, "version": VERSION,
                            "color": self.color, "updated_ms": now_ms, "waiting": items, "done": done,
-                           "status": status, "current": current}, f, ensure_ascii=False)
+                           "status": status, "current": current, "input_ms": input_ms}, f, ensure_ascii=False)
             os.replace(tmp, self.path)
         except OSError:
             return False
@@ -1829,6 +2023,17 @@ def shared_computers(folder: str, machine: str, now_ms: int) -> list:
     return sorted(out, key=lambda c: c[:4])
 
 
+def remote_inputs(folder: str, machine: str, now_ms: int, *, stale_ms: int = SYNC_STALE_MS) -> list:
+    """[(when its file was written, when it last had input)] of the user's other computers
+    that are on (a fresh file) and say so. Never raises."""
+    out = []
+    for _p, raw in _other_files(folder, machine):
+        updated, seen = _int(raw.get("updated_ms")), _int(raw.get("input_ms"))
+        if updated is not None and seen is not None and now_ms - updated <= stale_ms:
+            out.append((updated, seen))
+    return out
+
+
 def shared_colors(folder: str, machine: str) -> dict:
     """{label: tag colour} of the user's other computers, as each one chose it. Never raises."""
     out = {}
@@ -1871,8 +2076,11 @@ def read_shared(folder: str, machine: str, now_ms: int, *, stale_ms: int = SYNC_
             if kind == KIND_HANDED and not to:
                 continue
             activity = it.get("activity") if it.get("activity") in ACTIVITIES else None
+            choices = tuple(c for c in it.get("choices") or [] if isinstance(c, str))[:CHOICES_MAX] \
+                if isinstance(it.get("choices"), list) else ()
             out.append(Waiting(sid, title, None, kind, since, ask, src, turn, _text(it.get("client")), path, to,
-                               activity, kind == KIND_REVIEW and it.get("read") is True))
+                               activity, kind == KIND_REVIEW and it.get("read") is True,
+                               _text(it.get("question")), choices))
     return out
 
 
@@ -2845,7 +3053,7 @@ def project_groups(sessions, folder_of, listed: dict, now_ms: int, *, days: floa
 def project_attention(p: Project) -> tuple:
     """(how many of its chats are for you: need you, back from the Desk, or to review and not
     opened yet; the kind its chip's count is coloured in: KIND_NEEDS_YOU when one needs you)."""
-    need = sum(1 for c in p.chats if c.kind in (KIND_NEEDS_YOU, KIND_DUE))
+    need = sum(1 for c in p.chats if c.kind in NEEDS_KINDS)
     review = sum(1 for c in p.chats if c.kind == KIND_REVIEW and not c.read)
     return need + review, (KIND_NEEDS_YOU if need else KIND_REVIEW)
 
@@ -2853,11 +3061,136 @@ def project_attention(p: Project) -> tuple:
 def project_head(p: Project) -> str:
     """'Contoso · 3 chats · 1 needs you · 1 to review'."""
     n = len(p.chats)
-    need = sum(1 for c in p.chats if c.kind in (KIND_NEEDS_YOU, KIND_DUE))
+    need = sum(1 for c in p.chats if c.kind in NEEDS_KINDS)
     review = sum(1 for c in p.chats if c.kind == KIND_REVIEW and not c.read)
     busy = sum(1 for c in p.chats if c.kind == KIND_WORKING)
     return " · ".join([p.name, f"{n} chat{'s' if n != 1 else ''}"] + ([f"{need} need{'s' if need == 1 else ''} you"] if need else [])
                       + ([f"{review} to review"] if review else []) + ([f"{busy} working"] if busy else []))
+
+
+# --------------------------------------------------------------------------- #
+# Your phone: away from every computer, one message for the chats that wait on you
+# --------------------------------------------------------------------------- #
+PHONE_TEAMS = re.compile(r"(\.logic\.azure\.com|\.powerplatform\.com|\.webhook\.office\.com|powerautomate)", re.I)
+PHONE_TIMEOUT_S = 10
+PHONE_LIST_MAX = 6              # chats named in one message, at most
+PHONE_WORDS = {KIND_NEEDS_YOU: "needs your answer", KIND_REVIEW: "to review", KIND_DUE: "back from your Desk",
+               KIND_STUCK: "looks stuck"}
+_IDLE = {}                      # the native function idle_ms() calls, found once
+
+
+def idle_ms(platform: str | None = None) -> int | None:
+    """How long ago this computer last had keyboard or mouse input (ms); None when it
+    cannot tell (not macOS or Windows). Never raises."""
+    platform = platform or sys.platform
+    try:
+        import ctypes
+        if platform == "darwin":
+            f = _IDLE.get("mac")
+            if f is None:
+                lib = ctypes.cdll.LoadLibrary(
+                    "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+                f = lib.CGEventSourceSecondsSinceLastEventType
+                f.restype, f.argtypes = ctypes.c_double, [ctypes.c_int32, ctypes.c_uint32]
+                _IDLE["mac"] = f
+            return int(f(1, 0xFFFFFFFF) * 1000)     # the HID system's state, any input event
+        if platform == "win32":
+            class LastInput(ctypes.Structure):
+                _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+            info = LastInput(ctypes.sizeof(LastInput), 0)
+            if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+                return None
+            tick = ctypes.windll.kernel32.GetTickCount
+            tick.restype = ctypes.c_uint32
+            return (tick() - info.dwTime) & 0xFFFFFFFF     # both wrap at 2^32 ms
+    except Exception:
+        return None
+    return None
+
+
+def away(idle, others, after_ms: int) -> bool:
+    """The user is away from every computer: none here for after_ms (`idle`: idle_ms(), None:
+    cannot tell, so not away), nor on the others (remote_inputs(): each one's last input,
+    as of its last write, at least after_ms before that write)."""
+    return idle is not None and idle >= after_ms and all(updated - seen >= after_ms for updated, seen in others)
+
+
+@dataclass
+class PhoneAlerts:
+    """Which chats to tell the user's phone about: each waiting turn once, while the user
+    is away. Keyed on (desktop_id, since_ms), like the reminders."""
+    sent: dict = field(default_factory=dict)
+
+    def due(self, waiting, now_ms: int, *, after_ms: int, max_age_ms: int, is_away: bool) -> list:
+        """This computer's chats waiting on the user for after_ms (not over max_age_ms), not
+        told yet; none while the user is not away. Records them as told."""
+        live = {(w.desktop_id, w.since_ms) for w in waiting}
+        for k in [k for k in self.sent if k not in live]:
+            del self.sent[k]
+        if not is_away:
+            return []
+        out = [w for w in waiting if w.kind in ACTIONABLE and not w.read and w.source is None
+               and after_ms <= now_ms - w.since_ms <= max_age_ms and (w.desktop_id, w.since_ms) not in self.sent]
+        for w in out:
+            self.sent[(w.desktop_id, w.since_ms)] = now_ms
+        return out
+
+
+def phone_titles(url: str) -> bool:
+    """Chat titles go only to a Teams workflow (it stays in the user's Microsoft 365), never
+    to another service: they carry client names."""
+    return bool(PHONE_TEAMS.search(url or ""))
+
+
+def phone_text(due, here: str, now_ms: int, *, titles: bool) -> tuple:
+    """(title, body) of the phone message for these chats; their titles and questions only
+    with `titles`."""
+    n = len(due)
+    on = f" on the {here}" if here else ""
+    head = f"Claude: {n} chat{'s' if n != 1 else ''} need{'s' if n == 1 else ''} you{on}"
+    if not titles:
+        return head, "Open Claude when you are back."
+    lines = []
+    for w in due[:PHONE_LIST_MAX]:
+        lines.append(f"• {label(w, 70)} · {PHONE_WORDS.get(w.kind, 'waiting')} · {age_text(now_ms - w.since_ms)}")
+        if w.question:
+            lines.append(f"   {_cut(w.question, 140)}")
+    if n > PHONE_LIST_MAX:
+        lines.append(f"+ {n - PHONE_LIST_MAX} more")
+    return head, "\n".join(lines)
+
+
+def phone_request(url: str, title: str, body: str) -> tuple:
+    """(data, headers) to send: a Teams workflow (Power Automate, "when a webhook request is
+    received") gets an Adaptive Card; any other address (ntfy) plain text, the title in a
+    header."""
+    if phone_titles(url):
+        card = {"type": "AdaptiveCard", "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                "version": "1.4",
+                "body": [{"type": "TextBlock", "text": title, "weight": "Bolder", "wrap": True}]
+                + [{"type": "TextBlock", "text": line, "wrap": True, "spacing": "Small"} for line in body.splitlines()]}
+        data = {"type": "message", "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive",
+                                                    "contentUrl": None, "content": card}]}
+        return json.dumps(data, ensure_ascii=False).encode("utf-8"), {"Content-Type": "application/json"}
+    return body.encode("utf-8"), {"Content-Type": "text/plain; charset=utf-8", "Tags": "bell",
+                                  "Title": title.encode("latin-1", "replace").decode("latin-1")}
+
+
+def send_phone(url: str, title: str, body: str, *, urlopen=None, timeout: float = PHONE_TIMEOUT_S) -> str:
+    """Send the message to the phone address: "" when it went, else why, in a few words
+    (never the address: it is a secret). Never raises."""
+    if not isinstance(url, str) or not url.lower().startswith(("https://", "http://")):
+        return "Not a web address (https://…)"
+    data, headers = phone_request(url, title, body)
+    try:
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        with (urlopen or urllib.request.urlopen)(req, timeout=timeout) as r:
+            code = getattr(r, "status", 200)
+        return "" if 200 <= code < 300 else f"The address answered {code}"
+    except urllib.error.HTTPError as e:
+        return f"The address answered {e.code}"
+    except (urllib.error.URLError, OSError, ValueError):
+        return "Could not reach the address"
 
 
 # --------------------------------------------------------------------------- #
@@ -2898,9 +3231,13 @@ class Settings:
     time_log_dir: str = ""            # ... that folder ("": <Time Tracker's multi_pc_sync_path>/claude, else no log)
     time_log_folders: str = ""        # ... folder names it also notes, besides those under Clients\ ("A; B")
     time_log_tickets: str = ""        # ... your ticket numbers' pattern, a regular expression ("": no tickets)
+    show_questions: bool = True       # a chat that needs you: the question Claude asked and its answers, in the list
+    stuck_after_min: float = 20       # a running chat with nothing new this long: "looks stuck" (0: never)
+    phone_url: str = ""               # away from every computer: a message to this address (a Teams workflow, ntfy)
+    phone_after_min: float = 10       # ... once a chat has waited this long and no computer had input this long
 
 
-RAW_SETTINGS = {"time_log_folders", "time_log_tickets"}    # names and a pattern, not paths: no ~ or %VAR%
+RAW_SETTINGS = {"time_log_folders", "time_log_tickets", "phone_url"}   # names, a pattern, a web address: no ~ or %VAR%
 
 
 def load_settings(path=None) -> Settings:

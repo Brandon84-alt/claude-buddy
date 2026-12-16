@@ -29,6 +29,7 @@ import math
 from string import Template
 import json
 import os
+import threading
 import time
 from dataclasses import replace
 
@@ -59,15 +60,17 @@ PANEL_TOP = 12 if cb.MAC else 48   # below the top edge: clears a maximized wind
 FONT_FAMILY = "Segoe UI" if os.name == "nt" else ""   # "": the system font
 FONT_SCALE = 4 / 3 if cb.MAC else 1.0                 # macOS points are 72 dpi, Windows 96
 ROW_H = 46                     # one chat row, to fit the list above the taskbar
+CHOICES_H = 32                 # ... a question's second line and its answers
 DOT_COLOURS = {cb.KIND_NEEDS_YOU: "#e9b44c", cb.KIND_REVIEW: "#7aa7e0", cb.KIND_FINISHED: "#9c9a92",
-               cb.KIND_HANDED: "#a17a1d", cb.KIND_WORKING: "#d6d3ca", cb.KIND_DUE: "#e9b44c"}
+               cb.KIND_HANDED: "#a17a1d", cb.KIND_WORKING: "#d6d3ca", cb.KIND_DUE: "#e9b44c",
+               cb.KIND_STUCK: "#e9b44c"}
 PIN_MARK = "📌"                 # a chat back from the Desk (in place of its dot)
 AGE_COLOURS = {"recent": "#d6d3ca", "old": "#9c9a92"}   # a row's waiting time (a new one: its dot's colour)
 FRESH_TINT = 46                # alpha (of 255) of a new row's time tag, in its dot's colour
 SEP_COLOUR = "#75736c"         # the "·" between the header's counts
 HAIRLINE = "#45443f"           # between two chat trees
 BAR_IDLE = "#4a4945"           # a computer's bar on a tree with nothing for you
-HEAD_KINDS = (cb.KIND_NEEDS_YOU, cb.KIND_REVIEW, cb.KIND_DUE)   # the header's dot: the most urgent of these
+HEAD_KINDS = (cb.KIND_NEEDS_YOU, cb.KIND_STUCK, cb.KIND_REVIEW, cb.KIND_DUE)   # the header's dot: the most urgent of these
 RINGS = (cb.KIND_HANDED, cb.KIND_WORKING)     # a ring, not a dot: nothing for you in that chat now
 GLOW_COLOUR = "#eaa53a"        # the "lit" dot of a chat that needs an answer
 GLOW_PERIOD_MS = 1800          # one slow breath of that glow
@@ -147,6 +150,7 @@ class ClaudeBuddy(QObject):
     changed = pyqtSignal(int)          # waiting chats, after every poll
     superseded = pyqtSignal()          # standalone only: the tracker reminds now
     awake = pyqtSignal(bool)           # the Claude app opened (True) or closed (False)
+    phone_said = pyqtSignal(str)       # a message to the phone went ("") or not (why), from its thread
 
     def __init__(self, tray, *, integrated: bool, enabled=None, toast_icon=None, parent=None):
         super().__init__(parent)
@@ -192,6 +196,10 @@ class ClaudeBuddy(QObject):
         self.update_checked_ms = 0             # ... and when it ran
         self.toasted: list = []
         self._looks: dict = {}                 # {transcript: (mtime, what it showed)}: cb.with_transcripts
+        self._questions: dict = {}             # {transcript: (mtime, question)}: cb.with_questions
+        self.phone = cb.PhoneAlerts()          # the chats the phone was told about
+        self.phone_last = None                 # the last message's result ("" sent, else why), None: none yet
+        self.phone_said.connect(self._phone_result)
         self._errors: dict = {}                # {failed poll's place: when last logged}
         os.makedirs(cb.data_dir(), exist_ok=True)
         self._lock = QLockFile(os.path.join(cb.data_dir(), cb.LOCK_FILE))
@@ -283,13 +291,16 @@ class ClaudeBuddy(QObject):
                 return                               # asleep: no list, no icon, no reminder
             sessions = self.scanner.scan(now)
             metas = cb.with_transcripts(self.scanner.all, now, looks=self._looks,   # who really runs, doing what
-                                        old_ms=int(st.list_max_age_days * 24 * cb.H))
+                                        old_ms=int(st.list_max_age_days * 24 * cb.H),
+                                        stuck_ms=int(st.stuck_after_min * cb.MIN))
             live = {m.desktop_id: m for m in metas}
             sessions = [live.get(s.desktop_id, s) for s in sessions]
             local = cb.waiting_list(sessions, include_review=st.include_review_ready,
                                     now_ms=now, max_age_days=st.list_max_age_days,
                                     include_finished=st.include_finished,
                                     finished_max_age_h=st.finished_max_age_h)
+            if st.show_questions:                    # what each chat that needs you asked
+                local = cb.with_questions(local, metas, cache=self._questions)
             front = cb.foreground_exe()
             on_screen = cb.in_view(sessions) if cb.claude_in_front(front) else None
             seen = [w for w in local if w.kind == cb.KIND_FINISHED and w.desktop_id == on_screen]
@@ -333,6 +344,7 @@ class ClaudeBuddy(QObject):
             self.quiet = cb.fold_handed(self.quiet, listed)
             self.focus = cb.focus_excess(self.waiting, st.focus_limit)
             due = []
+            idle = cb.idle_ms()                      # no keyboard or mouse for this long (the phone alert)
             if self.has_lock():     # integrated: false until a running standalone has quit
                 try:                # its own guard: an error there must not empty the list
                     self.write_time_log(now, on_screen)
@@ -348,7 +360,8 @@ class ClaudeBuddy(QObject):
                                        {"update": self.update_status,
                                         "problems": cb.folder_problems(st.sync_dir, self.machine),
                                         "read": self.read_problem or ""},
-                                       cb.shared_current(self.current))
+                                       cb.shared_current(self.current),
+                                       input_ms=now - idle if idle is not None else None)
                 viewing = {on_screen} if on_screen else set()
                 if cb.remote_in_front(front):        # the Cloud PC's window: its own buddy shows them
                     viewing |= {w.desktop_id for w in shared}
@@ -358,6 +371,14 @@ class ClaudeBuddy(QObject):
                     if m is not None:
                         self.reminders.snooze(w.desktop_id, m["until"])
                 due = self.reminders.due(self.waiting if st.remind_remote else mine, now, viewing=viewing)
+                if st.phone_url:                     # away from every computer: tell the phone
+                    after = int(st.phone_after_min * cb.MIN)
+                    others = cb.remote_inputs(st.sync_dir, self.machine, now) if self.share else []
+                    tell = self.phone.due(mine, now, after_ms=after, max_age_ms=int(st.toast_max_age_h * cb.H),
+                                          is_away=cb.away(idle, others, after) and not self.paused())
+                    if tell:
+                        self.send_phone(*cb.phone_text(tell, self.here or cb.machine_label(self.machine), now,
+                                                       titles=cb.phone_titles(st.phone_url)))
             self.changed.emit(len(cb.actionable(self.waiting)))
             if due:
                 self.toast(due, now)
@@ -385,6 +406,24 @@ class ClaudeBuddy(QObject):
             self.tray.showMessage("Claude Buddy can't read your Claude chats", f"{problem}.\n{cb.READ_HINT}",
                                   self.tray.icon(), TOAST_MS)
             self.tray.last_message_tag = None        # a click on it opens no chat
+
+    def send_phone(self, title: str, body: str):
+        """Send a message to the phone address, in a thread (the network can be slow); the
+        result comes back through phone_said."""
+        url = self.settings.phone_url
+        threading.Thread(target=lambda: self.phone_said.emit(cb.send_phone(url, title, body)), daemon=True).start()
+
+    def test_phone(self):
+        """The Settings tab's "Send a test"."""
+        here = self.here or cb.machine_label(self.machine)
+        self.send_phone(f"Claude Buddy: a test from the {here}",
+                        "Your phone alerts work. A real one comes when a chat waits for you and you are away "
+                        "from your computers.")
+
+    def _phone_result(self, why: str):
+        self.phone_last = why
+        if why:                                      # never the address: it is a secret
+            cb.log_update(f"phone alert not sent: {why}")
 
     def toast(self, due, now):
         head, body = cb.toast_text(due, now)
@@ -645,7 +684,8 @@ class ClaudeBuddy(QObject):
                            + (f" · {finished} finished" if finished else "")).setEnabled(False)
             for w in self.waiting[:12]:
                 tag = {cb.KIND_REVIEW: "  [review]", cb.KIND_FINISHED: "  [finished]",
-                       cb.KIND_WORKING: "  [working]", cb.KIND_DUE: "  [back from Desk]"}.get(w.kind, "")
+                       cb.KIND_WORKING: "  [working]", cb.KIND_DUE: "  [back from Desk]",
+                       cb.KIND_STUCK: "  [looks stuck]"}.get(w.kind, "")
                 if w.read:
                     tag = "  [read]"
                 if w.kind == cb.KIND_HANDED and w.to:
@@ -860,7 +900,8 @@ def _waited(r) -> str:
         return "Pinned for later: " + ("back in the list " + r.age if r.age != "No date" else "no date")
     if r.kind == cb.KIND_DUE:
         return "Back from your Desk " + r.since + ". Open it, or pin it again"
-    return {cb.KIND_FINISHED: "Finished, not opened, ", cb.KIND_WORKING: "Working "}.get(r.kind, "Waiting ") + r.since
+    return {cb.KIND_FINISHED: "Finished, not opened, ", cb.KIND_WORKING: "Working ",
+            cb.KIND_STUCK: "Looks stuck: nothing new "}.get(r.kind, "Waiting ") + r.since
 
 
 def _hint(r) -> str:
@@ -883,7 +924,7 @@ def _desk_line(buddy, width: int, size: float = 8.5, *, open_: bool = False, on_
     ll.setContentsMargins(8, 3, 8, 3)
     ll.setSpacing(6)
     ll.addWidget(_label("▤", name="more", size=size))
-    if any(p.kind == cb.KIND_NEEDS_YOU for p in buddy.desk_items()):
+    if any(p.kind in cb.NEEDS_KINDS for p in buddy.desk_items()):
         ll.addWidget(_label("●", colour=DOT_COLOURS[cb.KIND_NEEDS_YOU], size=6))
     ll.addWidget(_elided(_label("", name="more", bold=True, size=size), buddy.desk_line(), width - 60), 1)
     ll.addWidget(_label("▾" if open_ else "▸", name="chevron", size=size))
@@ -960,7 +1001,7 @@ def add_chat_actions(menu, buddy, sid: str):
     """A chat's right-click actions: pin it for later (or change its pin, or bring it back),
     open the Desk; done. A chat that waits on you can be snoozed for a while first."""
     w = next((x for x in buddy.waiting if x.desktop_id == sid), None)
-    if w is not None and w.kind in (cb.KIND_NEEDS_YOU, cb.KIND_REVIEW) and not w.read:
+    if w is not None and w.kind in (cb.KIND_NEEDS_YOU, cb.KIND_STUCK, cb.KIND_REVIEW) and not w.read:
         for minutes, text in cb.SNOOZE_CHOICES:
             menu.addAction(text).triggered.connect(lambda _=False, m=minutes: buddy.snooze(sid, m))
         menu.addSeparator()
@@ -1031,6 +1072,45 @@ def _indented(row: QWidget, indent: int) -> QWidget:
     hl.setSpacing(0)
     hl.addWidget(row)
     return holder
+
+
+def _two_lines(lab: QLabel, text: str, width: int) -> QLabel:
+    """`text` on at most two lines of `width`, broken between words, the rest cut with "…"."""
+    fm = QFontMetrics(lab.font())
+    words, first = text.split(), ""
+    while words and fm.horizontalAdvance((first + " " + words[0]).strip()) <= width:
+        first = (first + " " + words.pop(0)).strip()
+    if not first:                                # one long word: cut it on the first line
+        return _elided(lab, text, width)
+    rest = " ".join(words)
+    lab.setText(first + ("\n" + fm.elidedText(rest, Qt.ElideRight, width) if rest else ""))
+    lab.setToolTip(text if rest and fm.horizontalAdvance(rest) > width else "")
+    return lab
+
+
+def _choices(choices, width: int) -> QWidget:
+    """The answers Claude offered with its question, as small grey tags on one line ("+2"
+    for those that do not fit); click the chat to answer."""
+    box = QWidget()
+    line = QHBoxLayout(box)
+    line.setContentsMargins(0, 2, 0, 0)
+    line.setSpacing(4)
+    style = (f"color: {T['text2']}; background: {T['chip']}; border: 1px solid {T['hairline']}; "
+             f"border-radius: 4px; padding: 0px 4px;")
+    used = 0
+    for i, text in enumerate(choices):
+        tag = _elided(_label("", name="choice", size=7.5), text, 110)
+        tag.setStyleSheet(style)
+        w = tag.sizeHint().width() + 4
+        rest = len(choices) - i - 1
+        if used + w + (28 if rest else 0) > width and i:
+            more = _label(f"+{len(choices) - i}", name="more", size=7.5)
+            line.addWidget(more)
+            break
+        line.addWidget(tag)
+        used += w
+    line.addStretch(1)
+    return box
 
 
 def _client_tag(client: str) -> QLabel:
@@ -1125,6 +1205,8 @@ def _dot(kind: str, activity: str | None = None, lit: bool = True, read: bool = 
         lab = _label(cb.ACTIVITIES[activity][0], size=8)
     elif kind == cb.KIND_DUE:                        # back from the Desk: its pin
         lab = _label(PIN_MARK, size=8)
+    elif kind == cb.KIND_STUCK:                      # a warning sign: a shape, not a colour alone
+        lab = _label("⚠", colour=DOT_COLOURS[cb.KIND_STUCK], size=8, bold=True)
     else:                                            # a review you opened since: a blue ring
         lab = _label("○" if kind in RINGS or read else "●", colour=DOT_COLOURS.get(kind, DOT_COLOURS[cb.KIND_FINISHED]))
     if kind == cb.KIND_WORKING:
@@ -1878,7 +1960,7 @@ class ClaudePanel(QWidget):
         times, then every SWEEP_EVERY_S while it stays so. Nothing while reminders are paused."""
         b = self.buddy
         urgent = {w.desktop_id for w in b.waiting
-                  if w.kind in (cb.KIND_NEEDS_YOU, cb.KIND_DUE) or (w.kind == cb.KIND_REVIEW and not w.read)}
+                  if w.kind in cb.NEEDS_KINDS or (w.kind == cb.KIND_REVIEW and not w.read)}
         now = time.monotonic()
         usual = self._usual
         self._usual, self._usual_at = cb.update_usual(usual, len(urgent), now - self._usual_at), now
@@ -1892,7 +1974,7 @@ class ClaudePanel(QWidget):
             self._pulse_at = now
             if self._busy:
                 self._sweeps_left = SWEEPS
-        breathe = not quiet and any(w.kind in (cb.KIND_NEEDS_YOU, cb.KIND_DUE) for w in b.waiting)
+        breathe = not quiet and any(w.kind in cb.NEEDS_KINDS for w in b.waiting)
         if breathe and not self._breathe:
             self._breath_from = now
         self._breathe = breathe
@@ -1953,7 +2035,7 @@ class ClaudePanel(QWidget):
         """Amber when a chat needs you (or is back from the Desk), blue when one is to review,
         red when it cannot read the chats, else none."""
         kinds = {kind for _n, _w, kind in cb.head_counts(self.buddy.waiting)}
-        if kinds & {cb.KIND_NEEDS_YOU, cb.KIND_DUE}:
+        if kinds & set(cb.NEEDS_KINDS):
             return DOT_COLOURS[cb.KIND_NEEDS_YOU]
         if cb.KIND_REVIEW in kinds:
             return DOT_COLOURS[cb.KIND_REVIEW]
@@ -2039,6 +2121,14 @@ class ClaudePanel(QWidget):
             self.warn_lines.append(line)
         rows, more = cb.panel_rows(b.waiting, now, stale_after_h=b.settings.toast_max_age_h,
                                    limit=self._max_rows(), here=b.here, colors=b.colors)
+        budget, used, keep = self._max_rows() * ROW_H, 0, 0
+        for r in rows:                               # a line of answers makes a row taller
+            used += ROW_H + (CHOICES_H if r.choices else 0)
+            if used > budget and keep:
+                break
+            keep += 1
+        more += sum(1 for r in rows[keep:] if r.kind != cb.KIND_GROUP)
+        rows = rows[:keep]
         self._add_rows(lay, rows, text_w)
         if more:
             lay.addWidget(_label(f"   + {more} more in the tray icon menu", name="more", size=8))
@@ -2195,7 +2285,7 @@ class ClaudePanel(QWidget):
         hl = QHBoxLayout(line)
         hl.setContentsMargins(8, 4, 8, 4)
         hl.setSpacing(6)
-        need = sum(1 for c in p.chats if c.kind in (cb.KIND_NEEDS_YOU, cb.KIND_DUE))
+        need = sum(1 for c in p.chats if c.kind in cb.NEEDS_KINDS)
         review = sum(1 for c in p.chats if c.kind == cb.KIND_REVIEW and not c.read)
         busy = any(c.kind == cb.KIND_WORKING for c in p.chats)
         lit = bool(need or review or busy)
@@ -2246,7 +2336,8 @@ class ClaudePanel(QWidget):
                 row.clicked.connect(lambda sid=r.desktop_id: self.buddy.open(sid))
                 lay.addWidget(_indented(row, indent))
                 continue
-            row = _Clickable("row", f"{r.title}\n{r.detail}\n{_waited(r)}\n{_hint(r)}")
+            answers = f"Answers: {' · '.join(r.choices)}\n" if r.choices else ""
+            row = _Clickable("row", f"{r.title}\n{r.detail}\n{answers}{_waited(r)}\n{_hint(r)}")
             row.setProperty("desktop_id", r.desktop_id)
             rl = QHBoxLayout(row)
             rl.setContentsMargins(8, 6, 4, 6)
@@ -2267,8 +2358,12 @@ class ClaudePanel(QWidget):
                 line.addWidget(_elided(_label("", name="detail", size=8), r.detail,
                                        max(40, width - ctag.sizeHint().width() - 6)), 1)
                 col.addLayout(line)
+            elif r.choices:                          # Claude's question: on two lines if need be
+                col.addWidget(_two_lines(_label("", name="detail", size=8), r.detail, width))
             else:
                 col.addWidget(_elided(_label("", name="detail", size=8), r.detail, width))
+            if r.choices:                            # the answers Claude offered, as small tags
+                col.addWidget(_choices(r.choices, width))
             rl.addLayout(col, 1)
             rl.addWidget(_age(r), 0, Qt.AlignTop)
             if r.kind != cb.KIND_WORKING:            # a running chat: nothing to be done with yet
@@ -2629,7 +2724,8 @@ class DeskWindow(QWidget):
 
 
 PROJECT_WORDS = {cb.KIND_NEEDS_YOU: "needs you", cb.KIND_REVIEW: "to review", cb.KIND_FINISHED: "finished",
-                 cb.KIND_WORKING: "working now", cb.KIND_HANDED: "work passed on", cb.KIND_DUE: "back from the Desk"}
+                 cb.KIND_WORKING: "working now", cb.KIND_HANDED: "work passed on", cb.KIND_DUE: "back from the Desk",
+                 cb.KIND_STUCK: "looks stuck"}
 IDLE_COLOUR = "#807e77"        # a chat with nothing for you in the Projects tab
 
 
@@ -2680,6 +2776,8 @@ NUMBERS = {
     "max_reminders": ("Pop-ups per waiting chat", "Opening the chat starts over", 1, 20, ""),
     "finished_max_age_h": ("", "", 1, 168, "h"),
     "quiet_after_days": ("Move to the Desk after", "Chats left untouched · 0: never", 0, 90, "days"),
+    "stuck_after_min": ("Mark a chat stuck after", "Nothing new while working · 0: never", 0, 240, "min"),
+    "phone_after_min": ("When you are away for", "No keyboard or mouse on any computer", 1, 240, "min"),
 }
 SETTINGS_SAVE_MS = 600          # a number or a name is saved once the typing stops this long
 
@@ -2738,6 +2836,7 @@ class SettingsForm(QWidget):
         self._save_timer.timeout.connect(self.flush)
         self.restyle()
         buddy.changed.connect(self.sync)
+        buddy.phone_said.connect(self._phone_said)
 
     # ------------------------------------------------------------------ #
     def typing(self) -> bool:
@@ -2830,8 +2929,11 @@ class SettingsForm(QWidget):
         row.addWidget(fin)
         self._row(g, "Show finished chats", "In grey, until you open them", row)
         self._row(g, "Show chats that are working", "", self._switch("list_working"))
-        text, hint = NUMBERS["quiet_after_days"][:2]
-        self._row(g, text, hint, self._number("quiet_after_days"))
+        self._row(g, "Show Claude's question", "And the answers it offers, under a chat that needs you",
+                  self._switch("show_questions"))
+        for key in ("stuck_after_min", "quiet_after_days"):
+            text, hint = NUMBERS[key][:2]
+            self._row(g, text, hint, self._number(key))
 
         g = self._group(lay, "Your computers")
         folder = QHBoxLayout()
@@ -2856,6 +2958,29 @@ class SettingsForm(QWidget):
             sw = self._switch(key)
             sw.setEnabled(b.share is not None)
             self._row(g, text, hint, sw)
+
+        g = self._group(lay, "Your phone")
+        url = QLineEdit(st.phone_url)
+        url.setPlaceholderText("https://…")
+        url.setEchoMode(QLineEdit.PasswordEchoOnEdit)   # a secret: hidden unless you edit it
+        url.setFixedWidth(128)
+        url.textChanged.connect(lambda t: self._later("phone_url", t.strip()))
+        url.editingFinished.connect(self.flush)
+        self.fields["phone_url"] = url
+        self._row(g, "Send to", "A Teams workflow or ntfy address · empty: off", url)
+        text, hint = NUMBERS["phone_after_min"][:2]
+        self._row(g, text, hint, self._number("phone_after_min"))
+        test = QPushButton("Send a test")
+        test.clicked.connect(self.test_phone)
+        test.setEnabled(bool(st.phone_url))
+        url.textChanged.connect(lambda t: test.setEnabled(bool(t.strip())))
+        self.fields["phone_test"] = test
+        said = _label("", name="hint", size=8)
+        said.setWordWrap(True)
+        said.hide()                              # until a test was sent
+        self.fields["phone_said"] = said
+        self._row(g, "Try it", "Teams gets the chat titles; ntfy only how many", test)
+        g.addWidget(said)
 
         g = self._group(lay, "Time log")
         self._row(g, "Write it for Time Tracker", "Only when Time Tracker shares a folder",
@@ -2960,6 +3085,27 @@ class SettingsForm(QWidget):
         self.build()                             # the computers' switches follow the folder
         if self.buddy.panel is not None:
             self.buddy.panel.refresh()           # its new height
+
+    def test_phone(self):
+        self.flush()                             # the address just typed
+        self._said("Sending…", ok=True)
+        self.buddy.test_phone()
+
+    def _phone_said(self, why: str):
+        self._said("Sent. Check your phone." if not why else f"Not sent: {why}.", ok=not why)
+
+    def _said(self, text: str, *, ok: bool):
+        try:
+            said = self.fields.get("phone_said")
+            if said is None:
+                return
+            said.setText(text)
+            said.setVisible(bool(text))
+            said.setObjectName("hint" if ok else "bad")
+            said.style().unpolish(said)
+            said.style().polish(said)
+        except RuntimeError:
+            pass                                 # the tab was built again, or closed
 
     def open_file(self):
         path = os.path.join(cb.data_dir(), cb.SETTINGS_FILE)
@@ -3101,7 +3247,8 @@ def apply_theme(name) -> str:
     GLOW_COLOUR, CLIENT_COLOUR, WARN_COLOUR, EDGE_IDLE, IDLE_COLOUR = (T["glow"], T["client"], T["warn"],
                                                                       T["edge_idle"], T["idle"])
     DOT_COLOURS.update({cb.KIND_NEEDS_YOU: T["needs"], cb.KIND_REVIEW: T["review"], cb.KIND_FINISHED: T["finished"],
-                        cb.KIND_HANDED: T["handed"], cb.KIND_WORKING: T["working"], cb.KIND_DUE: T["needs"]})
+                        cb.KIND_HANDED: T["handed"], cb.KIND_WORKING: T["working"], cb.KIND_DUE: T["needs"],
+                        cb.KIND_STUCK: T["needs"]})
     AGE_COLOURS.update(recent=T["age_recent"], old=T["age_old"])
     PANEL_CSS, DESK_CSS, DOCK_CSS = PANEL_CSS_T.substitute(T), DESK_CSS_T.substitute(T), DOCK_CSS_T.substitute(T)
     return THEME

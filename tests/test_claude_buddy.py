@@ -1695,6 +1695,202 @@ class DoneTest(unittest.TestCase):
             self.assertEqual([c[1] for c in cb.shared_computers(tmp, "CPC-X", NOW)], ["Old-Mac"])
 
 
+def _call(i, name, **inp):
+    return {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": i, "name": name, "input": inp}]}}
+
+
+def _result(i, error=None):
+    r = {"type": "tool_result", "tool_use_id": i}
+    if error is not None:
+        r.update(is_error=True, content=error)
+    return {"type": "user", "message": {"content": [r]}}
+
+
+_DONE = {"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}]}}
+_TYPED = {"type": "user", "message": {"content": [{"type": "text", "text": "go"}]}}
+
+
+def _transcript(path, lines):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write('{"type": "summary"}\n' + "\n".join(json.dumps(x) for x in lines) + "\n")
+
+
+class AttentionTest(unittest.TestCase):
+    """The question a chat asks, a chat that looks stuck, and the phone when you are away."""
+
+    def test_the_question_and_its_answers_from_the_transcript(self):
+        card = {"questions": [{"question": "Which layout?", "options": [{"label": "Tabs"}, {"label": "Groups"}]},
+                              {"question": "Which colours?", "options": [{"label": "Dark"}]}]}
+        box = dict(recap="x", ask="Ship it?", actions=[{"label": "Yes"}, {"action": "commit"}, {"label": " "}])
+        cases = [
+            ([_TYPED, _call("1", "Read"), _result("1"), _call("2", "AskUserQuestion", **card)],
+             ("Which layout? (+1 more question)", ("Tabs", "Groups"))),               # a card still open
+            ([_TYPED, _call("2", "AskUserQuestion", **card), _result("2"), _call("3", cb.BOX_TOOL, **box),
+              _result("3"), _DONE], ("Ship it?", ("Yes", "Commit"))),                  # the box's question
+            ([_TYPED, _call("3", cb.BOX_TOOL, recap="x"), _result("3"), _DONE], None),   # a box with no question
+            ([_TYPED, _call("4", "ExitPlanMode", plan="# Add phone alerts\n\n1. ...")],
+             ("Approve the plan: Add phone alerts", ())),
+            ([_call("3", cb.BOX_TOOL, **box), _result("3"), _DONE, _TYPED, _call("5", "Read"), _result("5"), _DONE],
+             None),                                                                   # an earlier turn's question
+            ([_TYPED, _call("6", cb.BOX_TOOL, recap="x", ask="Why? " * 80), _result("6"), _DONE],
+             (("Why? " * 80).strip()[:cb.QUESTION_MAX - 1] + "…", ())),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "t.jsonl")
+            for lines, want in cases:
+                _transcript(path, lines)
+                self.assertEqual(cb.chat_question(path), want, lines)
+            self.assertIsNone(cb.chat_question(os.path.join(tmp, "missing.jsonl")))
+
+    def test_questions_are_read_for_the_chats_that_need_you(self):
+        need = replace(cb.parse_session(_session(sessionId="local_a")), cli_id="cli-a")
+        review = replace(cb.parse_session(_session(sessionId="local_b", postTurnSummary={
+            "status_category": "review_ready", "summarizes_uuid": "u"}, lastAssistantUuid="u")), cli_id="cli-b")
+        waiting = cb.waiting_list([need, review], now_ms=NOW)
+        reads, written = [], [NOW - MIN]
+
+        def ask(cache):
+            return {w.desktop_id: w for w in cb.with_questions(
+                waiting, [need, review], find=lambda cli: "/t/" + cli, mtime=lambda path: written[0],
+                read=lambda path: reads.append(path) or ("Ship it?", ["Yes", "Not now"]), cache=cache)}
+        cache = {}
+        got = ask(cache)
+        self.assertEqual((got["local_a"].question, got["local_a"].choices, got["local_b"].question, reads),
+                         ("Ship it?", ("Yes", "Not now"), None, ["/t/cli-a"]))   # a review asks nothing
+        ask(cache)
+        self.assertEqual(len(reads), 1)                                        # unchanged: not read again
+        written[0] = NOW
+        ask(cache)
+        self.assertEqual(len(reads), 2)
+        rows = {r.desktop_id: r for r in cb.panel_rows(list(got.values()), NOW)[0]}
+        self.assertEqual((rows["local_a"].detail, rows["local_a"].choices), ("Ship it?", ("Yes", "Not now")))
+        self.assertEqual(rows["local_b"].choices, ())
+        head, body = cb.toast_text([got["local_a"]], NOW)
+        self.assertIn("Ship it?\nYes · Not now", body)
+        cb.with_questions([], [need], cache=cache)
+        self.assertEqual(cache, {})                                            # no longer waiting: forgotten
+        with tempfile.TemporaryDirectory() as tmp:                             # the other computers see it too
+            cb.StatusShare(tmp, "CPC-X", "Cloud PC").publish([got["local_a"]], NOW)
+            there = cb.read_shared(tmp, "Mac", NOW)[0]
+            self.assertEqual((there.question, there.choices), ("Ship it?", ("Yes", "Not now")))
+            cb.StatusShare(tmp, "CPC-X", "Cloud PC", titles=False).publish([got["local_a"]], NOW + 1)
+            there = cb.read_shared(tmp, "Mac", NOW)[0]
+            self.assertEqual((there.question, there.choices), (None, ()))       # titles kept here: questions too
+
+    def test_the_same_error_again_and_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "t.jsonl")
+            for lines, want in [
+                ([_TYPED] + [x for i in range(4) for x in (_call(str(i), "Bash"), _result(str(i), f"exit {i}: no"))], 4),
+                ([_TYPED, _call("1", "Bash"), _result("1", "no such file"), _call("2", "Bash"),
+                  _result("2", "permission denied")], 1),                     # another error: one in a row
+                ([_TYPED, _call("1", "Bash"), _result("1", "no"), _call("2", "Bash"), _result("2")], 0),
+                ([_call("1", "Bash"), _result("1", "no"), _TYPED, _call("2", "Bash"), _result("2", "no")], 1),
+            ]:
+                _transcript(path, lines)
+                self.assertEqual(cb.same_errors(path), want, lines)
+            self.assertEqual(cb.same_errors(os.path.join(tmp, "missing.jsonl")), 0)
+
+    def test_a_chat_that_looks_stuck(self):
+        run = replace(_meta("local_r", ended=False, start=NOW - 3 * 24 * 60 * MIN, end=NOW - 3 * 24 * 60 * MIN),
+                      cli_id="cli-r")                                         # the session file: written days ago
+
+        def check(kind, quiet_min, errs=0, stuck=20):                         # its transcript: quiet_min ago
+            metas = cb.with_transcripts([run], NOW, find=lambda cli: "/t/" + cli, read=lambda path: kind,
+                                        mtime=lambda path: NOW - quiet_min * MIN, errors=lambda path: errs,
+                                        stuck_ms=stuck * MIN, looks={}, old_ms=30 * 24 * 60 * MIN)
+            return metas[0]
+        got = check("think", 25)
+        self.assertEqual((got.running, got.waiting.kind, got.waiting.needs_action, got.waiting.since_ms),
+                         (False, cb.KIND_STUCK, cb.STUCK_QUIET, NOW - 25 * MIN))
+        self.assertEqual(check("build", 25).waiting.needs_action, cb.STUCK_COMMAND)
+        self.assertTrue(check("think", 10).running)                           # not long enough
+        self.assertTrue(check("agents", 25).running)                          # a helper may take long
+        self.assertEqual(check("agents", 150).waiting.kind, cb.KIND_STUCK)    # ... not this long
+        self.assertTrue(check("think", 2 * 24 * 60).running)                  # an old turn left hanging
+        self.assertEqual(check("build", 1, errs=3).waiting.needs_action, cb.STUCK_REPEAT.format(3))
+        self.assertTrue(check("build", 1, errs=2).running)
+        self.assertTrue(check("think", 25, stuck=0).running)                  # 0: never
+        w = check("think", 25).waiting
+        self.assertEqual(cb.head_counts([w, _w("local_b")]),
+                         [(1, "needs you", cb.KIND_NEEDS_YOU), (1, "looks stuck", cb.KIND_STUCK)])
+        self.assertEqual((cb.actionable([w]), cb.toast_text([w], NOW)[0]), ([w], "A Claude chat looks stuck"))
+        self.assertIn("1 looks stuck", cb.panel_head([w]))
+        with tempfile.TemporaryDirectory() as tmp:                           # the other computers see it too
+            cb.StatusShare(tmp, "CPC-X", "Cloud PC").publish([w], NOW)
+            self.assertEqual([x.kind for x in cb.read_shared(tmp, "Mac", NOW)], [cb.KIND_STUCK])
+
+    def test_away_from_every_computer(self):
+        after = 10 * MIN
+        self.assertFalse(cb.away(None, [], after))                             # cannot tell: never away
+        self.assertFalse(cb.away(5 * MIN, [], after))
+        self.assertTrue(cb.away(11 * MIN, [], after))
+        self.assertFalse(cb.away(11 * MIN, [(NOW, NOW - 2 * MIN)], after))      # busy on the other one
+        self.assertTrue(cb.away(11 * MIN, [(NOW, NOW - 12 * MIN)], after))
+        self.assertIsInstance(cb.idle_ms(), (int, type(None)))
+        self.assertIsNone(cb.idle_ms("linux"))
+        with tempfile.TemporaryDirectory() as tmp:
+            cb.StatusShare(tmp, "CPC-X", "Cloud PC").publish([], NOW, input_ms=NOW - 3 * MIN)
+            self.assertEqual(cb.remote_inputs(tmp, "Mac", NOW + MIN), [(NOW, NOW - 3 * MIN)])
+            self.assertEqual(cb.remote_inputs(tmp, "Mac", NOW + 20 * MIN), [])  # off: its file is old
+            self.assertEqual(cb.remote_inputs(tmp, "CPC-X", NOW), [])           # not its own
+            cb.StatusShare(tmp, "CPC-X", "Cloud PC").publish([], NOW + 2 * MIN)   # cannot tell
+            self.assertEqual(cb.remote_inputs(tmp, "Mac", NOW + 3 * MIN), [])
+
+    def test_the_phone_hears_once_while_you_are_away(self):
+        alerts, kw = cb.PhoneAlerts(), dict(after_ms=10 * MIN, max_age_ms=12 * 60 * MIN)
+        old, new = _w("local_a", since=NOW - 15 * MIN), _w("local_b", since=NOW - 5 * MIN)
+        there = replace(_w("local_c", since=NOW - 30 * MIN), source="Cloud PC")
+        read = replace(_w("local_d", since=NOW - 30 * MIN, kind=cb.KIND_REVIEW), read=True)
+        ancient = _w("local_e", since=NOW - 13 * 60 * MIN)
+        chats = [old, new, there, read, ancient]
+        self.assertEqual(alerts.due(chats, NOW, is_away=False, **kw), [])
+        self.assertEqual(alerts.due(chats, NOW, is_away=True, **kw), [old])     # waited long enough, here
+        self.assertEqual(alerts.due(chats, NOW, is_away=True, **kw), [])        # once
+        self.assertEqual(alerts.due(chats, NOW + 6 * MIN, is_away=True, **kw), [new])
+        again = replace(old, since_ms=NOW)                                      # answered, waits again
+        self.assertEqual(alerts.due([again], NOW + 11 * MIN, is_away=True, **kw), [again])
+        title, body = cb.phone_text([old, new], "Mac", NOW, titles=False)
+        self.assertEqual((title, body), ("Claude: 2 chats need you on the Mac", "Open Claude when you are back."))
+        q = replace(old, title="Contoso - Price list", question="Ship it?")
+        self.assertEqual(cb.phone_text([q], "Mac", NOW, titles=True),
+                         ("Claude: 1 chat needs you on the Mac", "• Contoso - Price list · needs your answer · 15 min\n"
+                                                                 "   Ship it?"))
+        teams = "https://prod-12.westus.logic.azure.com:443/workflows/abc/triggers/manual/paths/invoke?sig=x"
+        self.assertEqual([cb.phone_titles(u) for u in (teams, "https://ntfy.sh/my-topic", "")], [True, False, False])
+        data, headers = cb.phone_request(teams, "Claude: 1 chat needs you", "• A\n   B")
+        card = json.loads(data)["attachments"][0]
+        self.assertEqual((card["contentType"], [b["text"] for b in card["content"]["body"]]),
+                         ("application/vnd.microsoft.card.adaptive", ["Claude: 1 chat needs you", "• A", "   B"]))
+        data, headers = cb.phone_request("https://ntfy.sh/t", "Claude: on the Mac…", "Open Claude")
+        self.assertEqual((data, headers["Title"]), (b"Open Claude", "Claude: on the Mac?"))   # a header: latin-1
+
+        class Answer:
+            def __init__(self, status):
+                self.status = status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        sent = []
+        self.assertEqual(cb.send_phone("https://ntfy.sh/t", "T", "B", urlopen=lambda r, timeout: sent.append(r)
+                                       or Answer(200)), "")
+        self.assertEqual((sent[0].get_method(), sent[0].data), ("POST", b"B"))
+        self.assertEqual(cb.send_phone("https://x/t", "T", "B", urlopen=lambda r, timeout: Answer(500)),
+                         "The address answered 500")
+
+        def refuse(r, timeout):
+            raise cb.urllib.error.URLError("no route")
+        self.assertEqual(cb.send_phone("https://x/t", "T", "B", urlopen=refuse), "Could not reach the address")
+        self.assertEqual(cb.send_phone("ntfy.sh/t", "T", "B"), "Not a web address (https://…)")
+
+    def test_phone_and_stuck_settings(self):
+        self.assertEqual(cb.setting_value("phone_url", " https://x.test/a%20b%PATH%/~ "), "https://x.test/a%20b%PATH%/~")
+        self.assertEqual((cb.setting_value("stuck_after_min", 0), cb.setting_value("show_questions", "yes")), (0.0, None))
+
+
 if cbq is not None:
     class FakeTray(QObject):
         messageClicked = pyqtSignal()
@@ -1730,6 +1926,50 @@ class ControllerTest(TempEnv, unittest.TestCase):
             p = mock.patch.object(cb, name, return_value=value)
             p.start()
             self.addCleanup(p.stop)
+
+    def test_the_question_in_the_list_and_the_phone_when_away(self):
+        import http.server
+        import threading
+        cfg = os.environ["CLAUDE_CONFIG_DIR"]
+        os.makedirs(os.path.join(cfg, "projects", "x"))
+        _transcript(os.path.join(cfg, "projects", "x", self.session["cliSessionId"] + ".jsonl"),
+                    [_TYPED, _call("1", cb.BOX_TOOL, recap="x", ask="Ship it?",
+                                   actions=[{"label": "Yes"}, {"label": "Not now"}]), _result("1"), _DONE])
+        got = []
+
+        class Phone(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                got.append((self.headers.get("Title"), self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        server = http.server.HTTPServer(("127.0.0.1", 0), Phone)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        b = cbq.ClaudeBuddy(FakeTray(), integrated=False)
+        self.addCleanup(b.release)
+        with mock.patch.object(cb, "idle_ms", return_value=MIN):             # at your computer
+            b.tick()
+            self.assertEqual((b.waiting[0].question, b.waiting[0].choices), ("Ship it?", ("Yes", "Not now")))
+            self.assertTrue(b.change_setting("phone_url", f"http://127.0.0.1:{server.server_port}/my-topic"))
+            self.assertTrue(b.change_setting("phone_after_min", 5))
+            time.sleep(0.3)
+        self.assertEqual(got, [])                                             # ... nothing
+        with mock.patch.object(cb, "idle_ms", return_value=30 * MIN):
+            b.tick()
+            for _ in range(50):
+                if got:
+                    break
+                time.sleep(0.1)
+            b.tick()
+            time.sleep(0.3)
+        self.assertEqual(len(got), 1, got)                                    # once, while you are away
+        self.assertTrue(got[0][0].startswith("Claude: 1 chat needs you on the "), got)
+        self.assertEqual(got[0][1], b"Open Claude when you are back.")       # ntfy: no title, no client
+        b.change_setting("show_questions", False)
+        self.assertIsNone(b.waiting[0].question)                              # off: Claude's summary only
 
     def test_tracker_takes_over_from_a_running_standalone(self):
         standalone = cbq.ClaudeBuddy(FakeTray(), integrated=False)
@@ -2863,6 +3103,72 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertEqual(out["shared"], [True, "Cloud PC", True, [True, True, True], True])   # no restart
         self.assertEqual(out["unshared"], [True, None, "", [False, False, False]])
         self.assertEqual(out["closed"], ["waiting", True, False, 7.0])     # the gear again: back, typed saved
+
+    def test_answers_in_the_list_and_a_test_message_from_settings(self):
+        cfg = os.environ["CLAUDE_CONFIG_DIR"]
+        os.makedirs(os.path.join(cfg, "projects", "x"))
+        _transcript(os.path.join(cfg, "projects", "x", self.session["cliSessionId"] + ".jsonl"),
+                    [_TYPED, _call("1", cb.BOX_TOOL, recap="x", ask="Ship it?",
+                                   actions=[{"label": "Yes"}, {"label": "Not now"}]), _result("1"), _DONE])
+        script = (
+            "import http.server, json, os, sys, threading, time\n"
+            f"sys.path.insert(0, {_SRC!r})\n"
+            "from PyQt5.QtCore import QObject, pyqtSignal\n"
+            "from PyQt5.QtWidgets import QApplication, QLabel, QLineEdit\n"
+            "app = QApplication([])\n"
+            "import claude_buddy as cb, claude_buddy_qt as cbq\n"
+            "cb.claude_in_front = lambda exe=None: False\n"
+            "cb.claude_app_open = lambda **k: True\n"
+            "cb.idle_ms = lambda platform=None: 0\n"
+            "got = []\n"
+            "class Phone(http.server.BaseHTTPRequestHandler):\n"
+            "    def do_POST(self):\n"
+            "        got.append(self.rfile.read(int(self.headers['Content-Length'])).decode())\n"
+            "        self.send_response(200); self.end_headers()\n"
+            "    def log_message(self, *a): pass\n"
+            "server = http.server.HTTPServer(('127.0.0.1', 0), Phone)\n"
+            "threading.Thread(target=server.serve_forever, daemon=True).start()\n"
+            "class Tray(QObject):\n"
+            "    messageClicked = pyqtSignal()\n"
+            "    def showMessage(self, *a): pass\n"
+            "    def icon(self): return None\n"
+            "b = cbq.ClaudeBuddy(Tray(), integrated=False)\n"
+            "b.has_lock()\n"
+            "p = cbq.ClaudePanel(b)\n"
+            "b.tick()\n"
+            "out = {'choices': [l.text() for l in p.findChildren(QLabel) if l.objectName() == 'choice'],\n"
+            "       'stuck': cbq._dot(cb.KIND_STUCK).text()}\n"
+            "b.open_settings(); w = p.settings_form\n"
+            "url = w.fields['phone_url']\n"
+            "out['rows'] = [w.fields['phone_test'].isEnabled(), url.echoMode() == QLineEdit.PasswordEchoOnEdit,\n"
+            "               'stuck_after_min' in w.fields, 'show_questions' in w.fields]\n"
+            "url.setText(f'http://127.0.0.1:{server.server_port}/t')\n"
+            "out['enabled'] = w.fields['phone_test'].isEnabled()\n"
+            "w.fields['phone_test'].click()\n"
+            "for _ in range(50):\n"
+            "    app.processEvents()\n"
+            "    if w.fields['phone_said'].text().startswith('Sent'): break\n"
+            "    time.sleep(0.1)\n"
+            "out['said'] = [w.fields['phone_said'].text(), bool(got) and 'Your phone alerts work' in got[0],\n"
+            "               cb.load_settings().phone_url.endswith('/t')]\n"
+            "url.setText('http://127.0.0.1:1/t'); w.fields['phone_test'].click()\n"
+            "for _ in range(50):\n"
+            "    app.processEvents()\n"
+            "    if w.fields['phone_said'].text().startswith('Not sent'): break\n"
+            "    time.sleep(0.1)\n"
+            "out['failed'] = [w.fields['phone_said'].text(), w.fields['phone_said'].objectName()]\n"
+            "b.stop(); server.shutdown()\n"
+            "print(json.dumps(out))\n")
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        p = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["choices"], ["Yes", "Not now"])                  # the answers, under the question
+        self.assertEqual(out["stuck"], "⚠")
+        self.assertEqual(out["rows"], [False, True, True, True])              # no address: nothing to test
+        self.assertTrue(out["enabled"])
+        self.assertEqual(out["said"], ["Sent. Check your phone.", True, True])
+        self.assertEqual(out["failed"], ["Not sent: Could not reach the address.", "bad"])
 
     def test_hide_the_list_and_bring_it_back(self):
         script = (
