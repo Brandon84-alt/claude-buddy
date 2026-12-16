@@ -199,6 +199,7 @@ class ClaudeBuddy(QObject):
         self._questions: dict = {}             # {transcript: (mtime, question)}: cb.with_questions
         self.phone = cb.PhoneAlerts()          # the chats the phone was told about
         self.phone_last = None                 # the last message's result ("" sent, else why), None: none yet
+        self.widget = cb.WidgetFile()          # the iPhone widget's status file (settings.widget)
         self.phone_said.connect(self._phone_result)
         self._errors: dict = {}                # {failed poll's place: when last logged}
         os.makedirs(cb.data_dir(), exist_ok=True)
@@ -280,6 +281,7 @@ class ClaudeBuddy(QObject):
                 self.claude_open = open_now
                 self.timer.setInterval(int(max(5.0, st.poll_s) * 1000) if open_now else ASLEEP_POLL_MS)
                 if not open_now:
+                    self.write_widget(now, claude_open=False)
                     self.waiting, self.hidden, self.later, self.quiet, self.done_list = [], [], [], [], []
                     self.snoozed = []
                     self.focus = None
@@ -379,6 +381,7 @@ class ClaudeBuddy(QObject):
                     if tell:
                         self.send_phone(*cb.phone_text(tell, self.here or cb.machine_label(self.machine), now,
                                                        titles=cb.phone_titles(st.phone_url)))
+                self.write_widget(now)
             self.changed.emit(len(cb.actionable(self.waiting)))
             if due:
                 self.toast(due, now)
@@ -406,6 +409,17 @@ class ClaudeBuddy(QObject):
             self.tray.showMessage("Claude Buddy can't read your Claude chats", f"{problem}.\n{cb.READ_HINT}",
                                   self.tray.icon(), TOAST_MS)
             self.tray.last_message_tag = None        # a click on it opens no chat
+
+    def write_widget(self, now: int, *, claude_open: bool = True) -> bool:
+        """The iPhone widget's status file, when the setting is on and its folder exists
+        (Scriptable installed on an iPhone of the same iCloud account)."""
+        st = self.settings
+        folder = cb.widget_folder(st.widget_dir) if st.widget else None
+        if folder is None or not self.has_lock():
+            return False
+        status = cb.widget_status(self.waiting if claude_open else [], now, self.here or cb.machine_label(self.machine),
+                                  titles=st.widget_titles, paused=self.paused(), claude_open=claude_open)
+        return self.widget.write(folder, status, now)
 
     def send_phone(self, title: str, body: str):
         """Send a message to the phone address, in a thread (the network can be slow); the
@@ -2981,6 +2995,13 @@ class SettingsForm(QWidget):
         self.fields["phone_said"] = said
         self._row(g, "Try it", "Teams gets the chat titles; ntfy only how many", test)
         g.addWidget(said)
+        ready = cb.widget_folder(st.widget_dir) is not None
+        self._row(g, "iPhone widget", "Through the free Scriptable app: counts on your home screen" if ready
+                  else "Install the free Scriptable app on your iPhone first (iCloud on)", self._switch("widget"))
+        names = self._switch("widget_titles")
+        names.setEnabled(st.widget)
+        self.fields["widget"].toggled.connect(names.setEnabled)
+        self._row(g, "Chat titles in the widget", "They go through iCloud", names)
 
         g = self._group(lay, "Time log")
         self._row(g, "Write it for Time Tracker", "Only when Time Tracker shares a folder",

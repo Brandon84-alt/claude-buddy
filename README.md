@@ -145,6 +145,21 @@ anywhere. It comes and goes with the Claude app: nothing on screen while Claude 
   "Send a test" checks the address. With one list across your computers, each computer
   tells your phone about its own chats, and you count as away only when every one of them is
   idle. Nothing goes while reminders are paused.
+- **An iPhone widget** (Settings, "Your phone", "iPhone widget"): your counts on the home
+  screen ("2 need you", "1 looks stuck · 1 to review", the oldest chat's waiting time), and on
+  the medium and large widgets the chats themselves, with the time it was last updated.
+  1. Install the free **Scriptable** app on your iPhone, with iCloud on for it (the same
+     Apple account as your computer). Its folder then shows in iCloud Drive on the computer.
+  2. Turn on "iPhone widget". Claude Buddy writes a small status file and the widget's script
+     ("Claude Buddy") into that folder, and keeps the status up to date.
+  3. On the iPhone: touch and hold the home screen, add a Scriptable widget, then edit it
+     and pick the "Claude Buddy" script.
+
+  iOS refreshes widgets on its own schedule, often every 15 minutes or so: it is for a glance,
+  the phone message is for news. It updates while Claude Buddy runs (the Claude app open), and
+  says "Claude is closed" or "not updated since 18:05" otherwise. On the Mac, the list holds
+  the Cloud PC's chats too, so one widget covers both. The file goes through iCloud: counts
+  and times only, unless you turn on "Chat titles in the widget".
 - **Pause reminders for 1 hour** (right-click the list, or the tray icon menu): no pop-up, no
   pulse, no sweep, no phone message for any chat until it ends or you pick "Resume reminders". The chats stay
   in the list. To set one chat aside for days, pin it for later (see "The Desk").
@@ -546,7 +561,10 @@ After editing the file by hand, restart Claude Buddy:
   "show_questions": true,
   "stuck_after_min": 20,
   "phone_url": "",
-  "phone_after_min": 10
+  "phone_after_min": 10,
+  "widget": false,
+  "widget_titles": false,
+  "widget_dir": ""
 }
 ```
 
@@ -596,6 +614,9 @@ After editing the file by hand, restart Claude Buddy:
 - `phone_url`: where the phone message goes when you are away (a Teams workflow or an ntfy
   topic; empty: off). Keep it to yourself: anyone with it can post to you.
   `phone_after_min`: how long a chat waits, and how long every computer stays idle, first.
+- `widget: true` keeps the iPhone widget's status file up to date (see "An iPhone widget");
+  `widget_titles: true` adds the chat titles and questions; `widget_dir`: another folder
+  than Scriptable's in iCloud Drive.
 
 The colour theme, the list's place and its style are not in this file: the list's menus
 set them, and each computer keeps its own.
@@ -631,6 +652,9 @@ python "$env:LOCALAPPDATA\TimeTracker\claude_buddy\claude_buddy_tray.py" --check
   and questions only to a Teams workflow, to any other address only how many chats wait. The
   shared file holds when each computer last had input (a time, nothing else), so the others
   know whether you are away.
+- The iPhone widget's file (only with `widget`) goes through iCloud: the counts, the computer's
+  name and waiting times; chat titles and questions only with `widget_titles`. Never an id
+  or a folder.
 - Careful during a screen share: the list and the pop-ups show your chat titles. Hide the
   list and pause reminders first (right-click the list).
 

@@ -3194,6 +3194,197 @@ def send_phone(url: str, title: str, body: str, *, urlopen=None, timeout: float 
 
 
 # --------------------------------------------------------------------------- #
+# The iPhone widget: a small status file in Scriptable's iCloud Drive folder, and the script
+# that draws it (opt-in: widget). Counts only, unless widget_titles.
+# --------------------------------------------------------------------------- #
+WIDGET_STATUS = "claude-buddy-status.json"
+WIDGET_SCRIPT = "Claude Buddy.js"
+WIDGET_HEARTBEAT_MS = 5 * MIN   # rewritten this often, even unchanged: the widget shows when it was
+WIDGET_CHATS = 5                # chats in the file, at most (the large widget shows 5)
+WIDGET_JS = """// Variables used by Scriptable.
+// These must be at the very top of the file. Do not edit.
+// icon-color: deep-brown; icon-glyph: comment-dots;
+// Claude Buddy's widget. Claude Buddy writes this file on your computer and replaces it when
+// it changes: do not edit it. Add a Scriptable widget to your home screen and pick this script.
+const fm = FileManager.iCloud()
+const file = fm.joinPath(fm.documentsDirectory(), "__STATUS__")
+let data = null
+try {
+  if (fm.fileExists(file)) {
+    await fm.downloadFileFromiCloud(file)
+    data = JSON.parse(fm.readString(file))
+  }
+} catch (e) {
+  data = null
+}
+const C = (light, dark) => Color.dynamic(new Color(light), new Color(dark))
+const BG = C("#faf9f5", "#262624"), TEXT = C("#1f1e1d", "#faf9f5"), DIM = C("#73726c", "#a29f96")
+const AMBER = C("#b7791f", "#e9b44c"), BLUE = C("#2f6fbf", "#7aa7e0"), GREY = C("#8a8880", "#9c9a92")
+const KINDS = {
+  needs_you: [AMBER, "●", (n) => (n === 1 ? "needs you" : "need you")],
+  stuck: [AMBER, "⚠", (n) => (n === 1 ? "looks stuck" : "look stuck")],
+  due: [AMBER, "●", () => "back from the Desk"],
+  review: [BLUE, "●", () => "to review"],
+  working: [GREY, "○", () => "working"],
+}
+const ago = (ms) => {
+  const m = Math.max(0, Math.round((Date.now() - ms) / 60000))
+  if (m < 1) return "now"
+  if (m < 60) return m + " min"
+  const h = Math.floor(m / 60)
+  return h < 24 ? h + "h " + String(m % 60).padStart(2, "0") + "m" : Math.floor(h / 24) + " d"
+}
+const clock = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+const family = config.widgetFamily || "medium"
+const w = new ListWidget()
+w.backgroundColor = BG
+w.setPadding(12, 14, 12, 14)
+const head = w.addText("CLAUDE")
+head.font = Font.semiboldSystemFont(10)
+head.textColor = DIM
+w.addSpacer(4)
+if (!data) {
+  const t = w.addText("Waiting for Claude Buddy on your computer")
+  t.font = Font.systemFont(13)
+  t.textColor = DIM
+} else if (data.claude_open === false) {
+  const t = w.addText("Claude is closed")
+  t.font = Font.boldSystemFont(18)
+  t.textColor = DIM
+} else {
+  const c = data.counts || {}
+  const order = ["needs_you", "stuck", "due", "review"].filter((k) => c[k] > 0)
+  const top = order[0]
+  const big = w.addText(top ? c[top] + " " + KINDS[top][2](c[top]) : "Nothing waiting")
+  big.font = Font.boldSystemFont(family === "small" ? 20 : 22)
+  big.textColor = top ? KINDS[top][0] : TEXT
+  big.minimumScaleFactor = 0.6
+  big.lineLimit = 1
+  const rest = order.slice(1).map((k) => c[k] + " " + KINDS[k][2](c[k]))
+  if (c.working > 0) rest.push(c.working + " working")
+  if (data.paused) rest.push("reminders paused")
+  if (rest.length) {
+    const r = w.addText(rest.join(" · "))
+    r.font = Font.systemFont(12)
+    r.textColor = DIM
+    r.lineLimit = 1
+  }
+  const room = family === "large" ? 5 : family === "small" ? 0 : 2
+  const chats = (data.chats || []).slice(0, room)
+  if (chats.length) w.addSpacer(8)
+  for (const chat of chats) {
+    const kind = KINDS[chat.kind] || KINDS.review
+    const row = w.addStack()
+    row.centerAlignContent()
+    const dot = row.addText(kind[1] + " ")
+    dot.font = Font.systemFont(11)
+    dot.textColor = kind[0]
+    const name = row.addText(chat.title || kind[2](1) + (chat.computer ? " · " + chat.computer : ""))
+    name.font = Font.semiboldSystemFont(13)
+    name.textColor = TEXT
+    name.lineLimit = 1
+    row.addSpacer()
+    const age = row.addText(" " + ago(chat.since_ms))
+    age.font = Font.systemFont(11)
+    age.textColor = DIM
+    if (chat.question && family === "large") {
+      const q = w.addText("   " + chat.question)
+      q.font = Font.systemFont(11)
+      q.textColor = DIM
+      q.lineLimit = 1
+    }
+    w.addSpacer(3)
+  }
+  if (!chats.length && data.oldest_ms) {
+    const o = w.addText("Oldest waits " + ago(data.oldest_ms))
+    o.font = Font.systemFont(12)
+    o.textColor = DIM
+  }
+}
+w.addSpacer()
+if (data && data.updated_ms) {
+  const stale = Date.now() - data.updated_ms > 15 * 60000
+  const f = w.addText((data.computer || "") + (stale ? " · not updated since " : " · ") + clock(data.updated_ms))
+  f.font = Font.systemFont(10)
+  f.textColor = stale ? AMBER : DIM
+  f.lineLimit = 1
+}
+w.refreshAfterDate = new Date(Date.now() + 5 * 60000)
+if (config.runsInWidget) {
+  Script.setWidget(w)
+} else {
+  await w.presentMedium()
+}
+Script.complete()
+""".replace("__STATUS__", WIDGET_STATUS)
+
+
+def widget_dirs(home: str | None = None) -> list:
+    """Where Scriptable keeps its scripts in iCloud Drive: on a Mac, and on Windows with iCloud."""
+    home = home or os.path.expanduser("~")
+    return [os.path.join(home, "Library", "Mobile Documents", "iCloud~dk~simonbs~Scriptable", "Documents"),
+            os.path.join(home, "iCloudDrive", "iCloud~dk~simonbs~Scriptable")]
+
+
+def widget_folder(setting: str = "", home: str | None = None) -> str | None:
+    """The widget's folder: `setting` (widget_dir) when it exists, else Scriptable's iCloud
+    Drive folder once the app made it (installed on an iPhone of the same Apple account);
+    None when there is none yet."""
+    if setting:
+        return setting if os.path.isdir(setting) else None
+    return next((d for d in widget_dirs(home) if os.path.isdir(d)), None)
+
+
+def widget_status(waiting, now_ms: int, here: str, *, titles: bool, paused: bool = False,
+                  claude_open: bool = True) -> dict:
+    """What the widget shows: the header's counts, when the oldest chat for you started
+    waiting, and those chats, the most urgent first (their titles and questions only with
+    `titles`). No id, no folder."""
+    counts = {k: n for n, _words, k in head_counts(waiting)}
+    mine = sorted(actionable(waiting), key=lambda w: (w.kind not in NEEDS_KINDS, w.since_ms))
+    return {"version": VERSION, "updated_ms": now_ms, "computer": here, "claude_open": claude_open,
+            "paused": paused, "counts": counts, "oldest_ms": min((w.since_ms for w in mine), default=None),
+            "chats": [{"kind": w.kind, "since_ms": w.since_ms, "computer": w.source or here,
+                       "title": label(w, 60) if titles else None,
+                       "question": _cut(w.question, 120) if titles and w.question else None}
+                      for w in mine[:WIDGET_CHATS]]}
+
+
+class WidgetFile:
+    """Writes the widget's status (and its script, when missing or changed) to its folder:
+    when the status changed, or every WIDGET_HEARTBEAT_MS. Never raises."""
+
+    def __init__(self):
+        self._sig = None
+        self._written = 0
+
+    def write(self, folder: str, status: dict, now_ms: int) -> bool:
+        sig = json.dumps({k: v for k, v in status.items() if k != "updated_ms"}, sort_keys=True)
+        if sig == self._sig and now_ms - self._written < WIDGET_HEARTBEAT_MS:
+            return False
+        try:
+            script = os.path.join(folder, WIDGET_SCRIPT)
+            try:
+                with open(script, encoding="utf-8") as f:
+                    same = f.read() == WIDGET_JS
+            except OSError:
+                same = False
+            if not same:
+                _write_text(script, WIDGET_JS)
+            _write_text(os.path.join(folder, WIDGET_STATUS), json.dumps(status, ensure_ascii=False))
+        except OSError:
+            return False
+        self._sig, self._written = sig, now_ms
+        return True
+
+
+def _write_text(path: str, text: str) -> None:
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+
+
+# --------------------------------------------------------------------------- #
 # Reminder rules
 # --------------------------------------------------------------------------- #
 @dataclass
@@ -3235,6 +3426,9 @@ class Settings:
     stuck_after_min: float = 20       # a running chat with nothing new this long: "looks stuck" (0: never)
     phone_url: str = ""               # away from every computer: a message to this address (a Teams workflow, ntfy)
     phone_after_min: float = 10       # ... once a chat has waited this long and no computer had input this long
+    widget: bool = False              # an iPhone widget (the Scriptable app): its status file in iCloud Drive
+    widget_titles: bool = False       # ... with chat titles and questions (they go through iCloud)
+    widget_dir: str = ""              # ... where ("": Scriptable's iCloud Drive folder, once the app made it)
 
 
 RAW_SETTINGS = {"time_log_folders", "time_log_tickets", "phone_url"}   # names, a pattern, a web address: no ~ or %VAR%

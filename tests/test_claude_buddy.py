@@ -1886,6 +1886,86 @@ class AttentionTest(unittest.TestCase):
         self.assertEqual(cb.send_phone("https://x/t", "T", "B", urlopen=refuse), "Could not reach the address")
         self.assertEqual(cb.send_phone("ntfy.sh/t", "T", "B"), "Not a web address (https://…)")
 
+    def test_the_widget_status(self):
+        need = replace(_w("local_a", since=NOW - 20 * MIN), title="Contoso - Invoice export", question="Which format?")
+        stuck = _w("local_b", since=NOW - 30 * MIN, kind=cb.KIND_STUCK)
+        review = replace(_w("local_c", since=NOW - 90 * MIN, kind=cb.KIND_REVIEW), source="Cloud PC")
+        busy = _w("local_d", since=NOW - MIN, kind=cb.KIND_WORKING)
+        got = cb.widget_status([need, stuck, review, busy], NOW, "Mac", titles=False)
+        self.assertEqual(got["counts"], {cb.KIND_NEEDS_YOU: 1, cb.KIND_STUCK: 1, cb.KIND_REVIEW: 1, cb.KIND_WORKING: 1})
+        self.assertEqual([(c["kind"], c["computer"], c["title"]) for c in got["chats"]],
+                         [(cb.KIND_STUCK, "Mac", None), (cb.KIND_NEEDS_YOU, "Mac", None),
+                          (cb.KIND_REVIEW, "Cloud PC", None)])                  # urgent first, oldest first
+        self.assertEqual((got["oldest_ms"], got["claude_open"], got["computer"]), (NOW - 90 * MIN, True, "Mac"))
+        self.assertNotIn("local_", json.dumps(got))                            # no id: nothing to open from there
+        self.assertNotIn("Contoso", json.dumps(got))                           # counts only, by default
+        got = cb.widget_status([need], NOW, "Mac", titles=True)
+        self.assertEqual((got["chats"][0]["title"], got["chats"][0]["question"]),
+                         ("Contoso - Invoice export", "Which format?"))
+        self.assertEqual(cb.widget_status([], NOW, "Mac", titles=False, claude_open=False)["claude_open"], False)
+
+    def test_the_widget_files(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.assertIsNone(cb.widget_folder("", home=home))                # no Scriptable yet
+            self.assertIsNone(cb.widget_folder(os.path.join(home, "nope")))
+            mac = cb.widget_dirs(home)[0]
+            os.makedirs(mac)
+            self.assertEqual(cb.widget_folder("", home=home), mac)              # the app made its folder
+            self.assertEqual(cb.widget_folder(home), home)
+            files = cb.WidgetFile()
+            status = cb.widget_status([_w()], NOW, "Mac", titles=False)
+            self.assertTrue(files.write(mac, status, NOW))
+            with open(os.path.join(mac, cb.WIDGET_SCRIPT), encoding="utf-8") as f:
+                self.assertEqual(f.read(), cb.WIDGET_JS)
+            with open(os.path.join(mac, cb.WIDGET_STATUS), encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["counts"], {cb.KIND_NEEDS_YOU: 1})
+            self.assertFalse(files.write(mac, dict(status, updated_ms=NOW + MIN), NOW + MIN))   # unchanged
+            self.assertTrue(files.write(mac, dict(status, updated_ms=NOW + 6 * MIN), NOW + 6 * MIN))   # heartbeat
+            with open(os.path.join(mac, cb.WIDGET_SCRIPT), "w", encoding="utf-8") as f:
+                f.write("// edited")
+            self.assertTrue(files.write(mac, dict(status, paused=True), NOW + 7 * MIN))
+            with open(os.path.join(mac, cb.WIDGET_SCRIPT), encoding="utf-8") as f:
+                self.assertEqual(f.read(), cb.WIDGET_JS)                       # put back as it should be
+        self.assertFalse(cb.WidgetFile().write(os.path.join(home, "gone"), status, NOW))   # never raises
+
+    @unittest.skipIf(shutil.which("node") is None, "needs Node.js")
+    def test_the_widget_script_draws(self):
+        harness = r"""
+const out = []
+const text = (t) => { out.push(t); return {} }
+globalThis.FileManager = { iCloud: () => ({ joinPath: (a, b) => a + "/" + b, documentsDirectory: () => "/d",
+  fileExists: () => process.argv[3] !== "none", downloadFileFromiCloud: async () => {},
+  readString: () => process.argv[3] }) }
+globalThis.Color = class { static dynamic(a, b) { return b } }
+globalThis.Font = { semiboldSystemFont: () => 0, systemFont: () => 0, boldSystemFont: () => 0 }
+globalThis.ListWidget = class { setPadding() {} addText(t) { return text(t) } addSpacer() {}
+  addStack() { return { centerAlignContent() {}, addText: (t) => text(t), addSpacer() {} } }
+  async presentMedium() {} }
+globalThis.config = { widgetFamily: process.argv[2], runsInWidget: true }
+globalThis.Script = { setWidget: () => out.push("[widget]"), complete: () => {} }
+const src = require("fs").readFileSync(process.argv[4], "utf8")
+;(async () => { await (async () => {}).constructor(src)(); console.log(JSON.stringify(out)) })()
+"""
+        status = cb.widget_status([replace(_w(since=NOW - 20 * MIN), title="Contoso - Invoice export"),
+                                   _w("local_b", kind=cb.KIND_STUCK)], int(time.time() * 1000), "Mac", titles=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            js, h = os.path.join(tmp, "w.js"), os.path.join(tmp, "h.js")
+            with open(js, "w", encoding="utf-8") as f:
+                f.write(cb.WIDGET_JS)
+            with open(h, "w", encoding="utf-8") as f:
+                f.write(harness)
+
+            def draw(family, data):
+                p = subprocess.run(["node", h, family, data, js], capture_output=True, text=True, timeout=60)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return json.loads(p.stdout)
+            self.assertEqual(draw("medium", "none")[:2], ["CLAUDE", "Waiting for Claude Buddy on your computer"])
+            got = draw("medium", json.dumps(status))
+            self.assertEqual(got[1:3], ["1 needs you", "1 looks stuck"])
+            self.assertIn("Contoso - Invoice export", got)
+            self.assertEqual(got[-1], "[widget]")
+            self.assertNotIn("Contoso - Invoice export", draw("small", json.dumps(status)))   # small: counts
+
     def test_phone_and_stuck_settings(self):
         self.assertEqual(cb.setting_value("phone_url", " https://x.test/a%20b%PATH%/~ "), "https://x.test/a%20b%PATH%/~")
         self.assertEqual((cb.setting_value("stuck_after_min", 0), cb.setting_value("show_questions", "yes")), (0.0, None))
@@ -1970,6 +2050,28 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertEqual(got[0][1], b"Open Claude when you are back.")       # ntfy: no title, no client
         b.change_setting("show_questions", False)
         self.assertIsNone(b.waiting[0].question)                              # off: Claude's summary only
+
+    def test_the_widget_file_follows_the_list(self):
+        folder = os.path.join(self.tmp, "Scriptable")
+        os.makedirs(folder)
+        b = cbq.ClaudeBuddy(FakeTray(), integrated=False)
+        self.addCleanup(b.release)
+        status = os.path.join(folder, cb.WIDGET_STATUS)
+        b.tick()
+        self.assertFalse(os.path.exists(status))                              # off by default
+        b.change_setting("widget_dir", folder)
+        b.change_setting("widget", True)
+        with open(status, encoding="utf-8") as f:
+            got = json.load(f)
+        self.assertEqual((got["counts"], got["chats"][0]["title"]), ({cb.KIND_NEEDS_YOU: 1}, None))
+        self.assertTrue(os.path.exists(os.path.join(folder, cb.WIDGET_SCRIPT)))
+        b.change_setting("widget_titles", True)
+        with open(status, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["chats"][0]["title"], "Fix the thing")
+        with mock.patch.object(cb, "claude_app_open", return_value=False):   # Claude closed: the widget says so
+            b.tick()
+        with open(status, encoding="utf-8") as f:
+            self.assertEqual((json.load(f)["claude_open"]), False)
 
     def test_tracker_takes_over_from_a_running_standalone(self):
         standalone = cbq.ClaudeBuddy(FakeTray(), integrated=False)
@@ -3157,6 +3259,10 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "    if w.fields['phone_said'].text().startswith('Not sent'): break\n"
             "    time.sleep(0.1)\n"
             "out['failed'] = [w.fields['phone_said'].text(), w.fields['phone_said'].objectName()]\n"
+            "names = w.fields['widget_titles']\n"
+            "out['widget'] = [names.isEnabled()]\n"
+            "w.fields['widget'].click()\n"
+            "out['widget'] += [names.isEnabled(), cb.load_settings().widget]\n"
             "b.stop(); server.shutdown()\n"
             "print(json.dumps(out))\n")
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
@@ -3169,6 +3275,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
         self.assertTrue(out["enabled"])
         self.assertEqual(out["said"], ["Sent. Check your phone.", True, True])
         self.assertEqual(out["failed"], ["Not sent: Could not reach the address.", "bad"])
+        self.assertEqual(out["widget"], [False, True, True])                  # titles: only with the widget on
 
     def test_hide_the_list_and_bring_it_back(self):
         script = (
