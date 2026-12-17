@@ -1960,7 +1960,7 @@ const src = require("fs").readFileSync(process.argv[4], "utf8")
                 f.write(harness)
 
             def draw(family, data):
-                p = subprocess.run(["node", h, family, data, js], capture_output=True, text=True, timeout=60)
+                p = subprocess.run(["node", h, family, data, js], capture_output=True, encoding="utf-8", timeout=60)
                 self.assertEqual(p.returncode, 0, p.stderr)
                 return json.loads(p.stdout)
             self.assertEqual(draw("medium", "none")[:2], ["CLAUDE", "Waiting for Claude Buddy on your computer"])
