@@ -1017,6 +1017,9 @@ def _read_line(who: str | None, text: str, width: int, size: float = 8) -> QWidg
     return line
 
 
+DONE_TIP = ("Done, or answered somewhere else (Teams, a call): hide this chat until it has something new")
+
+
 def add_chat_actions(menu, buddy, sid: str):
     """A chat's right-click actions: pin it for later (or change its pin, or bring it back),
     open the Desk; done. A chat that waits on you can be snoozed for a while first."""
@@ -1033,7 +1036,7 @@ def add_chat_actions(menu, buddy, sid: str):
         menu.addAction("Pin for later…").triggered.connect(lambda: ask_pin(buddy, sid))
     menu.addAction(buddy.desk_line().replace("Desk", "Open the Desk", 1)).triggered.connect(buddy.open_desk)
     if buddy._find(sid) is not None or buddy.pins.get(sid, {}).get("on"):
-        menu.addAction("Done: hide this chat until it has something new").triggered.connect(
+        menu.addAction("Done, or answered elsewhere: hide this chat until it has something new").triggered.connect(
             lambda: buddy.mark_done(sid))
 
 
@@ -1560,6 +1563,7 @@ class ClaudePanel(QWidget):
         self.chips: dict = {}                    # Projects tab: {project name or "All": its chip}, for tests
         self.project_lines: dict = {}            # ... all of them: {project name: its line}, for tests
         self.project_rows: list = []             # ... one of them: its chats' rows, for tests
+        self.project_done: list = []             # ... and the ✓ on those that are for you, for tests
         self.warn_lines: list = []               # "⚠ Claude's chat files changed: ...", for tests
         self._stale = False                      # a poll came in during that press
         buddy.panel = self
@@ -2140,6 +2144,7 @@ class ClaudePanel(QWidget):
         self.head = head
         self.rows, self.done_buttons, self.tags, self.client_lines, self.warn_lines = [], [], [], [], []
         self.tabs, self.chips, self.project_lines, self.project_rows = {}, {}, {}, []
+        self.project_done = []
         if self.collapsed:
             return w
         w.setFixedWidth(PANEL_W)
@@ -2359,6 +2364,14 @@ class ClaudePanel(QWidget):
         rl.addWidget(_elided(_label("", colour="" if lit else T["text3"], size=9),
                              ("↳ " if c.side else "") + title, PANEL_W - 110), 1)
         rl.addWidget(_label("working" if c.kind == cb.KIND_WORKING else _ago(now, c.activity_ms), name="age", size=8))
+        if c.kind in cb.NEEDS_KINDS or (c.kind == cb.KIND_REVIEW and not c.read):   # for you: the ✓ is here too
+            done = _Button("done", DONE_TIP)
+            dl = QHBoxLayout(done)
+            dl.setContentsMargins(6, 2, 6, 2)
+            dl.addWidget(_label("✓", name="tick", size=10))
+            done.clicked.connect(lambda sid=c.desktop_id: self.buddy.mark_done(sid))
+            rl.addWidget(done, 0, Qt.AlignVCenter)
+            self.project_done.append(done)
         row.clicked.connect(lambda sid=c.desktop_id: self.buddy.open(sid))
         return row
 
@@ -2426,7 +2439,7 @@ class ClaudePanel(QWidget):
             rl.addLayout(col, 1)
             rl.addWidget(_age(r), 0, Qt.AlignTop)
             if r.kind != cb.KIND_WORKING:            # a running chat: nothing to be done with yet
-                done = _Button("done", "Done: hide this chat until it has something new")
+                done = _Button("done", DONE_TIP)
                 dl = QHBoxLayout(done)
                 dl.setContentsMargins(6, 2, 6, 2)
                 dl.addWidget(_label("✓", name="tick", size=10))

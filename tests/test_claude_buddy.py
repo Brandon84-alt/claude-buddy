@@ -2229,10 +2229,59 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "all": {"tab": "projects", "chips": ["All", "Contoso", "Fabrikam"], "rows": 0,
                     "lines": {"Contoso": ["Contoso", "1", "10 min", "›"], "Fabrikam": ["Fabrikam", "1 d", "›"]}},
             "all_chip": [["All", "1"], "All your projects, one line each\n1 for you"],
-            "contoso": [["●", "Fix the thing", "10 min"]], "opened": [cb.deep_link(self.sid)],
+            "contoso": [["●", "Fix the thing", "10 min", "✓"]], "opened": [cb.deep_link(self.sid)],
             "after_poll": ["projects", "contoso", 1], "back_to_all": ["Contoso", "Fabrikam"],
             "waiting_again": ["waiting", 1, []], "empty_hides": False, "menu_opens": [True, "projects"],
             "menu": ["Projects: your chats by folder"]})
+
+    def test_projects_done_tick(self):
+        """A chat that is for you has a ✓ in the Projects tab too: answered somewhere else (Teams), one click."""
+        proj = os.path.join(self.tmp, "claude-cfg", "projects", "C--Dev-x")
+        os.makedirs(proj)
+        with open(os.path.join(proj, self.session["cliSessionId"] + ".jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Edit", "id": "t1",
+                 "input": {"file_path": "C:\\Dev\\x\\Contoso\\notes.md"}}]}}) + "\n")
+        quiet = _session(sessionId="local_quiet01", cwd="C:\\Dev\\Fabrikam", postTurnSummary=None,
+                         lastActivityAt=self.now - 26 * 60 * MIN, latestUserFrameAt=self.now - 27 * 60 * MIN)
+        with open(os.path.join(self.sessions_dir, "u1", "o1", "local_quiet01.json"), "w", encoding="utf-8") as f:
+            json.dump(quiet, f)
+        script = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {_SRC!r})\n"
+            "from PyQt5.QtCore import QObject, Qt, pyqtSignal\n"
+            "from PyQt5.QtTest import QTest\n"
+            "from PyQt5.QtWidgets import QApplication\n"
+            "app = QApplication([])\n"
+            "import claude_buddy as cb, claude_buddy_qt as cbq\n"
+            "cb.claude_in_front = lambda exe=None: False\n"
+            "cb.claude_app_open = lambda **k: True\n"
+            "opened = []\n"
+            "cb.open_link = lambda url, **k: opened.append(url) or True\n"
+            "class Tray(QObject):\n"
+            "    messageClicked = pyqtSignal()\n"
+            "    def showMessage(self, *a): pass\n"
+            "    def icon(self): return None\n"
+            "b = cbq.ClaudeBuddy(Tray(), integrated=False)\n"
+            "b.has_lock()\n"
+            "p = cbq.ClaudePanel(b)\n"
+            "b.tick()\n"
+            "kinds = lambda: [c.kind for pr in b.project_list() for c in pr.chats]\n"
+            "QTest.mouseClick(p.tabs['projects'], Qt.LeftButton)\n"
+            "QTest.mouseClick(p.chips['Contoso'], Qt.LeftButton)\n"
+            "out = {'before': kinds(), 'ticks': len(p.project_done), 'tip': 'elsewhere' in p.project_done[0].toolTip() or\n"
+            "       'somewhere else' in p.project_done[0].toolTip()}\n"
+            "QTest.mouseClick(p.project_done[0], Qt.LeftButton)\n"
+            "out['opened_by_it'] = opened\n"
+            "out['after'] = [kinds(), len(b.hidden), len(cb.actionable(b.waiting))]\n"
+            "b.stop()\n"
+            "print(json.dumps(out))\n")
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        p = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(out, {"before": ["needs_you", None], "ticks": 1, "tip": True, "opened_by_it": [],
+                               "after": [[None, None], 1, 0]})                    # grey now; its click opened nothing
 
     def test_panel_size(self):
         script = (
