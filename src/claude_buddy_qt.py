@@ -24,6 +24,7 @@ Rules and file reading: claude_buddy.py.
 """
 from __future__ import annotations
 
+import contextlib
 import html
 import math
 from string import Template
@@ -53,14 +54,19 @@ SURFACE = "#353432"            # the list: a step lighter than Claude's dark win
 BORDER = "#55534e"             # its edge
 SHADOW = 8                     # the soft shadow around it, in pixels (the window is this much bigger)
 EDGE_W = 3                     # the status edge along its top: amber (needs you), blue (to review), none
-PANEL_W = 380                  # list width; the collapsed pill is as wide as its text
+BASE_PANEL_W = 380             # list width at the normal size; the collapsed pill is as wide as its text
+PANEL_W = BASE_PANEL_W         # ... as it is now (apply_size)
 PANEL_MARGIN = 12              # from the right edge of the screen, and from the taskbar
 PANEL_TOP = 12 if cb.MAC else 48   # below the top edge: clears a maximized window's title bar and
                                    # close X (macOS: those are top-left, the menu bar is already out)
 FONT_FAMILY = "Segoe UI" if os.name == "nt" else ""   # "": the system font
 FONT_SCALE = 4 / 3 if cb.MAC else 1.0                 # macOS points are 72 dpi, Windows 96
-ROW_H = 46                     # one chat row, to fit the list above the taskbar
-CHOICES_H = 32                 # ... a question's second line and its answers
+BASE_ROW_H, BASE_CHOICES_H = 46, 32
+ROW_H = BASE_ROW_H             # one chat row, to fit the list above the taskbar
+CHOICES_H = BASE_CHOICES_H     # ... a question's second line and its answers
+UI_SCALE = 1.0                 # the size picked (cb.PANEL_SIZES): letters, width and row height grow by it
+SIZE = "normal"
+SIZE_NAMES = {"normal": "Normal", "large": "Large", "larger": "Larger", "huge": "Huge"}
 DOT_COLOURS = {cb.KIND_NEEDS_YOU: "#e9b44c", cb.KIND_REVIEW: "#7aa7e0", cb.KIND_FINISHED: "#9c9a92",
                cb.KIND_HANDED: "#a17a1d", cb.KIND_WORKING: "#d6d3ca", cb.KIND_DUE: "#e9b44c",
                cb.KIND_STUCK: "#e9b44c"}
@@ -833,7 +839,7 @@ def _rect(r) -> tuple:
 def _label(text: str, *, name: str = "", size: float = 9, bold: bool = False, colour: str = "") -> QLabel:
     lab = QLabel(text)
     font = QFont(FONT_FAMILY) if FONT_FAMILY else QFont()
-    font.setPointSizeF(size * FONT_SCALE)
+    font.setPointSizeF(size * FONT_SCALE * UI_SCALE)
     font.setWeight(QFont.DemiBold if bold else QFont.Normal)
     lab.setFont(font)
     lab.setTextFormat(Qt.PlainText)
@@ -1140,7 +1146,8 @@ class _HeadDot(QWidget):
     def __init__(self, colour: str, level: float = 0.0):
         super().__init__()
         self.colour, self.level = colour, level
-        self.setFixedSize(18, 18)
+        side = round(18 * UI_SCALE)              # grows with the list's size
+        self.setFixedSize(side, side)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
 
     def set_level(self, level: float):
@@ -1151,16 +1158,16 @@ class _HeadDot(QWidget):
     def paintEvent(self, _ev):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        c, g = QPointF(self.width() / 2, self.height() / 2), self.level
+        c, g, k = QPointF(self.width() / 2, self.height() / 2), self.level, self.width() / 18
         if g:
             ring = QColor(self.colour)
             ring.setAlpha(int(150 * g))
-            p.setPen(QPen(ring, 1.5))
+            p.setPen(QPen(ring, 1.5 * k))
             p.setBrush(Qt.NoBrush)
-            p.drawEllipse(c, 4.5 + 4 * g, 4.5 + 4 * g)
+            p.drawEllipse(c, (4.5 + 4 * g) * k, (4.5 + 4 * g) * k)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(self.colour))
-        p.drawEllipse(c, 4.5 + 1 * g, 4.5 + 1 * g)
+        p.drawEllipse(c, (4.5 + 1 * g) * k, (4.5 + 1 * g) * k)
 
 
 class _Breath(QObject):
@@ -1493,7 +1500,9 @@ class ClaudePanel(QWidget):
         self.setAttribute(Qt.WA_AlwaysShowToolTips)       # it is never the active window
         self.setAttribute(Qt.WA_MacAlwaysShowToolWindow)  # macOS hides tool windows of inactive apps
         self.setAttribute(Qt.WA_TranslucentBackground)
-        self.theme = apply_theme(cb.load_panel_state()["theme"])   # this computer's colours
+        first = cb.load_panel_state()
+        self.theme = apply_theme(first["theme"])                   # this computer's colours
+        self.size_name = apply_size(first["size"])                 # ... and size
         self.setStyleSheet(PANEL_CSS)
         frame = QFrame()
         frame.setObjectName("panel")
@@ -1840,7 +1849,21 @@ class ClaudePanel(QWidget):
     def _save(self):
         cb.save_panel_state({"anchor": self.anchor, "locked": self.locked, "mode": self.mode,
                              "dock": self.dock_choice, "color": self.color_choice, "hidden": self.list_hidden,
-                             "desk_open": self.desk_open, "theme": self.theme, "usual": self._usual})
+                             "desk_open": self.desk_open, "theme": self.theme, "size": self.size_name,
+                             "usual": self._usual})
+
+    def set_size(self, name: str):
+        """Size: the list (and the Desk, and the Settings tab) grow or shrink at once; remembered."""
+        if name == self.size_name:
+            return
+        self.size_name = apply_size(name)
+        self._save()
+        desk = self.buddy.desk
+        if desk is not None:
+            desk.refresh(force=True)
+        if self.settings_form is not None:
+            self.settings_form.build()           # its letters take the new size too
+        self.refresh()
 
     def set_theme(self, name: str):
         """Colours: the list, the Desk and the docked strips take theme `name` at once; remembered."""
@@ -1909,6 +1932,12 @@ class ClaudePanel(QWidget):
         else:
             menu.addAction("Pause reminders for 1 hour").triggered.connect(lambda: self.buddy.pause(60))
         add_hide_action(menu, self)
+        size_menu = menu.addMenu("Size")
+        for key, text in SIZE_NAMES.items():
+            act = size_menu.addAction(f"{text} ({round(cb.PANEL_SIZES[key] * 100)}%)")
+            act.setCheckable(True)
+            act.setChecked(self.size_name == key)
+            act.triggered.connect(lambda _=False, k=key: self.set_size(k))
         lock = menu.addAction("Lock position")
         lock.setCheckable(True)
         lock.setChecked(self.locked)
@@ -2233,7 +2262,9 @@ class ClaudePanel(QWidget):
     def _chip_rows(self, lay, projects: list, width: int, max_lines: int = 2):
         """'All', then a chip per project (its name and, in its dot's colour, how many of its chats
         are for you), the newest first, on max_lines lines at most: the others are under All."""
-        chips = [self._chip("All", None, 0, "", "All your projects, one line each")]
+        total, kind = cb.attention_total(projects)
+        chips = [self._chip("All", None, total, DOT_COLOURS.get(kind, ""),
+                            "All your projects, one line each" + (f"\n{total} for you" if total else ""))]
         for p in projects:
             n, colour = cb.project_attention(p)
             chips.append(self._chip(p.name if len(p.name) <= 22 else p.name[:21] + "…", p.name.casefold(), n,
@@ -2862,6 +2893,7 @@ class SettingsForm(QWidget):
         self.fields: dict = {}                   # {setting or part: its control}, for sync and the tests
         self.themes: dict = {}                   # {theme: its button}
         self.modes: dict = {}                    # {list mode: its button}
+        self.sizes: dict = {}                    # {size: its button}
         self._pending: dict = {}                 # {setting: value typed, not saved yet}
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -2912,7 +2944,7 @@ class SettingsForm(QWidget):
         lay = QVBoxLayout(body)
         lay.setContentsMargins(2, 0, 4, 4)
         lay.setSpacing(4)
-        self.fields, self.themes, self.modes = {}, {}, {}
+        self.fields, self.themes, self.modes, self.sizes = {}, {}, {}, {}
 
         if panel is not None:
             g = self._group(lay, "Look")
@@ -2924,6 +2956,15 @@ class SettingsForm(QWidget):
                 self.themes[key] = btn
                 row.addWidget(btn)
             self._row(g, "Colours", "Orange is harder to tell apart with red-green colour blindness", row,
+                      under=True)
+            row = QHBoxLayout()
+            row.setSpacing(4)
+            for key, text in SIZE_NAMES.items():
+                btn = self._choice(text, panel.size_name == key)
+                btn.clicked.connect(lambda _=False, k=key: self.pick_size(k))
+                self.sizes[key] = btn
+                row.addWidget(btn)
+            self._row(g, "Size", "Bigger letters and a wider list; it stays on top of your windows", row,
                       under=True)
             row = QHBoxLayout()
             row.setSpacing(4)
@@ -3088,6 +3129,8 @@ class SettingsForm(QWidget):
                 btn.setChecked(panel.theme == key)
             for mode, btn in self.modes.items():
                 btn.setChecked(panel.mode == mode)
+            for key, btn in self.sizes.items():
+                btn.setChecked(panel.size_name == key)
             if "back" in self.fields:
                 self.fields["back"].setEnabled(panel.anchor is not None)
             if "color" in self.fields and self.buddy.share is not None:
@@ -3108,6 +3151,9 @@ class SettingsForm(QWidget):
     def pick_mode(self, mode: str):
         self.buddy.panel.set_mode(mode)
         self.sync()
+
+    def pick_size(self, key: str):
+        self.buddy.panel.set_size(key)           # builds this tab again, in the new size
 
     def move_back(self):
         self.buddy.panel.reset_position()
@@ -3308,6 +3354,33 @@ def _ink(colour: str) -> str:
 apply_theme("claude")
 
 
+def apply_size(name) -> str:
+    """Make size `name` (a cb.PANEL_SIZES key; anything else: normal) the one in use: the letters,
+    the list's width and a chat row's height grow by it, the width never past the screen. Windows
+    already made take it when they are built again (ClaudePanel.set_size). Returns the name used."""
+    global SIZE, UI_SCALE, PANEL_W, ROW_H, CHOICES_H
+    SIZE = name if name in cb.PANEL_SIZES else "normal"
+    UI_SCALE = cb.PANEL_SIZES[SIZE]
+    width = round(BASE_PANEL_W * UI_SCALE)
+    screen = QApplication.primaryScreen() if QApplication.instance() else None
+    if screen is not None:
+        width = min(width, screen.availableGeometry().width() - 2 * (PANEL_MARGIN + SHADOW))
+    PANEL_W = max(BASE_PANEL_W, width)
+    ROW_H, CHOICES_H = round(BASE_ROW_H * UI_SCALE), round(BASE_CHOICES_H * UI_SCALE)
+    return SIZE
+
+
+@contextlib.contextmanager
+def _normal_size():
+    """Build a window that keeps its own fixed sizes (the docked strips) at the normal size."""
+    global UI_SCALE
+    kept, UI_SCALE = UI_SCALE, 1.0
+    try:
+        yield
+    finally:
+        UI_SCALE = kept
+
+
 class DockBar(QWidget):
     """The docked strip on one screen: a Windows app bar on the chosen edge, so maximized
     windows stop at it, like at the taskbar. On a side, the waiting chats as a narrow list;
@@ -3412,7 +3485,8 @@ class DockBar(QWidget):
                 self.box.removeWidget(self.content)
                 self.content.hide()
                 self.content.deleteLater()
-            self.content = self._build_side() if self.side() else self._build_line()
+            with _normal_size():                 # the strips keep their own size
+                self.content = self._build_side() if self.side() else self._build_line()
             self.box.addWidget(self.content)
         except Exception:
             pass

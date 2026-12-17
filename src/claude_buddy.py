@@ -76,6 +76,7 @@ LAUNCH_LABEL = "local.claudebuddy"          # the macOS LaunchAgent of install-c
 PANEL_MODES = ("floating", "docked", "edge")    # movable list / Windows app bar / tucked behind a line on the edge
 OLD_MODES = {"ghost": "edge"}                   # 1.17.0 and before: the see-through list, replaced by edge
 DOCK_EDGES = ("left", "top", "right", "bottom", "off")
+PANEL_SIZES = {"normal": 1.0, "large": 1.25, "larger": 1.5, "huge": 2.0}   # the list's size, times its normal one
 DOCK_SIDE_PX = 180                          # a strip on a side: its width at 96 dpi
 DOCK_LINE_PX = 28                           # a strip on top or at the bottom: its height at 96 dpi
 CURRENT_FILE = "current_client.json"        # written by Time Tracker: the client the user is on right now
@@ -1282,7 +1283,7 @@ def load_panel_state(path=None) -> dict:
     <data_dir>/claude_buddy_panel.json; a missing or malformed file is the default:
     top-right corner, not locked, the panel_mode setting, shown."""
     state = {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False,
-             "desk_open": False, "theme": None, "usual": None}
+             "desk_open": False, "theme": None, "usual": None, "size": "normal"}
     try:
         with open(path or os.path.join(data_dir(), PANEL_FILE), encoding="utf-8-sig") as f:
             raw = json.load(f)
@@ -1309,6 +1310,7 @@ def load_panel_state(path=None) -> dict:
         and 0 <= usual <= 1000 else None
     state["hidden"] = raw.get("hidden") is True
     state["desk_open"] = raw.get("desk_open") is True
+    state["size"] = raw.get("size") if raw.get("size") in PANEL_SIZES else "normal"
     return state
 
 
@@ -1325,6 +1327,7 @@ def save_panel_state(state: dict, path=None) -> bool:
                        "color": state.get("color"), "hidden": bool(state.get("hidden")),
                        "desk_open": bool(state.get("desk_open")),
                        "theme": state.get("theme") if isinstance(state.get("theme"), str) else None,
+                       "size": state.get("size") if state.get("size") in PANEL_SIZES else "normal",
                        "usual": round(state["usual"], 3) if isinstance(state.get("usual"), (int, float)) else None}, f)
         os.replace(tmp, path)
         return True
@@ -3056,6 +3059,18 @@ def project_attention(p: Project) -> tuple:
     need = sum(1 for c in p.chats if c.kind in NEEDS_KINDS)
     review = sum(1 for c in p.chats if c.kind == KIND_REVIEW and not c.read)
     return need + review, (KIND_NEEDS_YOU if need else KIND_REVIEW)
+
+
+def attention_total(projects: list) -> tuple:
+    """(how many chats in all these projects are for you, the kind its count is coloured in:
+    KIND_NEEDS_YOU when any of them needs you, else KIND_REVIEW): the count on the All chip."""
+    total, kind = 0, KIND_REVIEW
+    for p in projects:
+        n, k = project_attention(p)
+        total += n
+        if n and k == KIND_NEEDS_YOU:
+            kind = KIND_NEEDS_YOU
+    return total, kind
 
 
 def project_head(p: Project) -> str:

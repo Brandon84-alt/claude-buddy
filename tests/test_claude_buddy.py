@@ -585,19 +585,23 @@ class MiscTest(unittest.TestCase):
         self.assertEqual(cb.panel_position(300, 200, second, far, margin=12, top=48), (1500, 50))  # kept on it
         with tempfile.TemporaryDirectory() as tmp:
             p = os.path.join(tmp, "panel.json")
-            self.assertEqual(cb.load_panel_state(p), {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": None, "usual": None})
+            self.assertEqual(cb.load_panel_state(p), {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": None, "usual": None, "size": "normal"})
             self.assertTrue(cb.save_panel_state({"anchor": left, "locked": True, "mode": "edge",
                                                  "dock": {"D1": "top", "D2": "nowhere"}, "theme": "light"}, p))
             self.assertEqual(cb.load_panel_state(p), {"anchor": left, "locked": True, "mode": "edge",
-                                                      "dock": {"D1": "top"}, "color": None, "hidden": False, "desk_open": False, "theme": "light", "usual": None})
+                                                      "dock": {"D1": "top"}, "color": None, "hidden": False, "desk_open": False, "theme": "light", "usual": None, "size": "normal"})
             with open(p, "w", encoding="utf-8") as f:
                 f.write('{"mode": "ghost"}')                         # saved by 1.17.0: the see-through list
             self.assertEqual(cb.load_panel_state(p)["mode"], "edge")
             with open(p, "w", encoding="utf-8") as f:
                 f.write('{"anchor": {"x": "1", "y": 2, "side": "up"}, "locked": 1, "mode": "sideways", "dock": 3, "hidden": 1, "theme": "<b>"}')
-            self.assertEqual(cb.load_panel_state(p), {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": None, "usual": None})
+            self.assertEqual(cb.load_panel_state(p), {"anchor": None, "locked": False, "mode": None, "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": None, "usual": None, "size": "normal"})
             self.assertTrue(cb.save_panel_state({"hidden": True}, p))
             self.assertTrue(cb.load_panel_state(p)["hidden"])
+            self.assertTrue(cb.save_panel_state({"size": "larger"}, p))
+            self.assertEqual(cb.load_panel_state(p)["size"], "larger")
+            self.assertTrue(cb.save_panel_state({"size": "gigantic"}, p))
+            self.assertEqual(cb.load_panel_state(p)["size"], "normal")      # unknown: back to normal
 
 
 class MacAndSyncTest(unittest.TestCase):
@@ -2192,6 +2196,7 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "QTest.mouseClick(p.tabs['projects'], Qt.LeftButton)\n"
             "out['all'] = {'tab': p.tab, 'chips': list(p.chips), 'lines': {k: texts(v) for k, v in p.project_lines.items()},\n"
             "              'rows': len(p.rows)}\n"
+            "out['all_chip'] = [texts(p.chips['All']), p.chips['All'].toolTip()]\n"
             "QTest.mouseClick(p.chips['Contoso'], Qt.LeftButton)\n"
             "out['contoso'] = [texts(r) for r in p.project_rows]\n"
             "QTest.mouseClick(p.project_rows[0], Qt.LeftButton)\n"
@@ -2223,10 +2228,74 @@ class ControllerTest(TempEnv, unittest.TestCase):
             "edge": [True, True],
             "all": {"tab": "projects", "chips": ["All", "Contoso", "Fabrikam"], "rows": 0,
                     "lines": {"Contoso": ["Contoso", "1", "10 min", "›"], "Fabrikam": ["Fabrikam", "1 d", "›"]}},
+            "all_chip": [["All", "1"], "All your projects, one line each\n1 for you"],
             "contoso": [["●", "Fix the thing", "10 min"]], "opened": [cb.deep_link(self.sid)],
             "after_poll": ["projects", "contoso", 1], "back_to_all": ["Contoso", "Fabrikam"],
             "waiting_again": ["waiting", 1, []], "empty_hides": False, "menu_opens": [True, "projects"],
             "menu": ["Projects: your chats by folder"]})
+
+    def test_panel_size(self):
+        script = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {_SRC!r})\n"
+            "from PyQt5.QtCore import QObject, Qt, pyqtSignal\n"
+            "from PyQt5.QtTest import QTest\n"
+            "from PyQt5.QtWidgets import QApplication, QLabel, QMenu\n"
+            "app = QApplication([])\n"
+            "import claude_buddy as cb, claude_buddy_qt as cbq\n"
+            "cb.claude_in_front = lambda exe=None: False\n"
+            "cb.claude_app_open = lambda **k: True\n"
+            "class Tray(QObject):\n"
+            "    messageClicked = pyqtSignal()\n"
+            "    def showMessage(self, *a): pass\n"
+            "    def icon(self): return None\n"
+            "b = cbq.ClaudeBuddy(Tray(), integrated=False)\n"
+            "b.has_lock()\n"
+            "p = cbq.ClaudePanel(b)\n"
+            "b.tick()\n"
+            "pts = lambda: max(l.font().pointSizeF() for l in p.findChildren(QLabel))\n"
+            "out = {'normal': [p.size_name, cbq.PANEL_W, cbq.ROW_H, p.frame.width() - 12]}\n"
+            "small = pts()\n"
+            "menu = {}\n"
+            "orig = QMenu.exec_\n"
+            "QMenu.exec_ = lambda self, *a: menu.update(items=[(a.text(), a.isChecked(), a.menu() is not None)\n"
+            "                                                  for a in self.actions()]) or None\n"
+            "from PyQt5.QtGui import QContextMenuEvent\n"
+            "from PyQt5.QtCore import QPoint\n"
+            "p.contextMenuEvent(QContextMenuEvent(QContextMenuEvent.Mouse, QPoint(5, 5), p.mapToGlobal(QPoint(5, 5))))\n"
+            "out['menu_has_size'] = ('Size', False, True) in menu['items']\n"
+            "p.set_size('large')\n"
+            "out['large'] = [p.size_name, cbq.PANEL_W, cbq.ROW_H, round(pts() / small, 2), cb.load_panel_state()['size']]\n"
+            "p2 = cbq.ClaudePanel(b)\n"                                  # a restart: the size was remembered
+            "out['restart'] = [p2.size_name, cbq.PANEL_W]\n"
+            "p = p2; b.tick()\n"
+            "p.set_size('nope')\n"
+            "out['unknown'] = [p.size_name, cbq.PANEL_W]\n"
+            "b.open_settings(); w = p.settings_form\n"
+            "out['buttons'] = [btn.text() for btn in w.sizes.values()]\n"
+            "w.sizes['huge'].click()\n"
+            "out['huge'] = [p.size_name, cbq.PANEL_W, round(pts() / small, 2), cb.load_panel_state()['size'],\n"
+            "               [k for k, btn in p.settings_form.sizes.items() if btn.isChecked()]]\n"
+            "p.set_size('normal'); QTest.qWait(50)\n"                   # the old labels are deleted later
+            "out['back'] = [cbq.PANEL_W, cbq.ROW_H, round(pts() / small, 2)]\n"
+            "b.stop()\n"
+            "print(json.dumps(out))\n")
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        p = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["normal"][:3], ["normal", 380, 46])
+        self.assertTrue(out["menu_has_size"])
+        self.assertEqual(out["large"][:3] + out["large"][4:], ["large", 475, 58, "large"])   # 1.25 times 380 and 46 (57.5, rounded)
+        self.assertAlmostEqual(out["large"][3], 1.25, places=1)                              # the letters grow too
+        self.assertEqual(out["restart"], ["large", 475])                                      # remembered
+        self.assertEqual(out["unknown"], ["normal", 380])                                     # an unknown name: normal
+        self.assertEqual(out["buttons"], ["Normal", "Large", "Larger", "Huge"])
+        self.assertEqual(out["huge"][0], "huge")
+        self.assertEqual(out["huge"][1], 760)                                                 # twice 380, within the screen
+        self.assertAlmostEqual(out["huge"][2], 2.0, places=1)
+        self.assertEqual(out["huge"][3:], ["huge", ["huge"]])
+        self.assertEqual(out["back"], [380, 46, 1.0])
 
     def test_snooze_one_chat(self):
         self.assertEqual(cbq.head_lines([], snoozed=1), ("Nothing waiting", "", "1 snoozed"))
@@ -2637,12 +2706,12 @@ class ControllerTest(TempEnv, unittest.TestCase):
         x, y, folded = out["dragged"]
         self.assertEqual((out["moved_by"], folded), ([-300, 200], False))   # a drag moves, does not fold
         anchor = {"x": x, "y": y, "side": "left"}                          # dropped in the left half
-        self.assertEqual(out["saved"], {"anchor": anchor, "locked": False, "mode": "floating", "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": "claude", "usual": 1.0})
+        self.assertEqual(out["saved"], {"anchor": anchor, "locked": False, "mode": "floating", "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": "claude", "usual": 1.0, "size": "normal"})
         self.assertEqual(out["folded_at"], [x, y])                         # folds against its left edge
         self.assertEqual(out["restart_anchor"], anchor)                    # still there after a restart
         self.assertEqual(out["locked_drag"], [x, y, False])                # locked: no move, no fold
         self.assertEqual(out["reset_box"], out["open_box"])                # back to the top-right corner
-        self.assertEqual(out["saved_after_reset"], {"anchor": None, "locked": True, "mode": "floating", "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": "claude", "usual": 1.0})
+        self.assertEqual(out["saved_after_reset"], {"anchor": None, "locked": True, "mode": "floating", "dock": {}, "color": None, "hidden": False, "desk_open": False, "theme": "claude", "usual": 1.0, "size": "normal"})
         self.assertEqual(out["pressed"], [True, True, True])               # not rebuilt under the mouse
         self.assertEqual(out["release_lost"], [False, False])              # a lost release no longer freezes it
         self.assertEqual(len(out["logged"]), 1)                            # the same error once an hour
