@@ -38,7 +38,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
-VERSION = "1.20.0"                       # also in each computer's shared file, so --check shows it
+VERSION = "1.21.0"                       # also in each computer's shared file, so --check shows it
 KIND_NEEDS_YOU = "needs_you"
 KIND_REVIEW = "review"
 KIND_FINISHED = "finished"                  # done, and not opened since: listed in grey, never popped up
